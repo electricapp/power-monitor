@@ -5,7 +5,8 @@ use std::mem;
 use std::sync::OnceLock;
 
 unsafe extern "C" {
-    /// Returns the host port for the current machine. No release needed.
+    /// Returns a send right to the host port. Every call adds a reference that
+    /// the caller owns, so don't call this in a loop.
     pub fn mach_host_self() -> u32;
     /// Fill `info` with system statistics. `flavor = 4` (`HOST_VM_INFO64`) for VM stats.
     pub fn host_statistics64(host: u32, flavor: i32, info: *mut c_void, count: *mut u32) -> i32;
@@ -121,6 +122,13 @@ fn total_ram() -> u64 {
     *CACHE.get_or_init(|| sysctl_scalar::<u64>(c"hw.memsize", 0))
 }
 
+/// The host port, fetched once: `mach_host_self` adds a port reference per call,
+/// so calling it for every sample would leak one each time.
+fn host_port() -> u32 {
+    static CACHE: OnceLock<u32> = OnceLock::new();
+    *CACHE.get_or_init(|| unsafe { mach_host_self() })
+}
+
 /// Read current physical memory statistics.
 pub fn read_memory() -> Option<MemoryInfo> {
     let ps = page_size();
@@ -133,7 +141,7 @@ pub fn read_memory() -> Option<MemoryInfo> {
 
     let kr = unsafe {
         host_statistics64(
-            mach_host_self(),
+            host_port(),
             HOST_VM_INFO64,
             &mut stats as *mut _ as *mut c_void,
             &mut count,
@@ -191,4 +199,33 @@ pub fn read_swap() -> Option<SwapInfo> {
         used: usage.xsu_used,
         free: usage.xsu_avail,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_memory_does_not_leak_host_port_references() {
+        unsafe extern "C" {
+            static mach_task_self_: u32;
+            fn mach_port_get_refs(task: u32, name: u32, right: u32, refs: *mut u32) -> i32;
+        }
+        const MACH_PORT_RIGHT_SEND: u32 = 0;
+        let refs = || {
+            let mut n = 0u32;
+            let kr = unsafe {
+                mach_port_get_refs(mach_task_self_, host_port(), MACH_PORT_RIGHT_SEND, &mut n)
+            };
+            assert_eq!(kr, 0);
+            n
+        };
+
+        let before = refs();
+        for _ in 0..100 {
+            assert!(read_memory().is_some());
+        }
+        // Other tests may take a reference of their own meanwhile, but not 100.
+        assert!(refs() < before + 100, "leaked: {before} -> {}", refs());
+    }
 }

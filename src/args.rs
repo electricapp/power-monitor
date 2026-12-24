@@ -104,3 +104,32 @@ pub fn resolve_auth(inline: Option<String>, file: Option<String>) -> Option<Stri
         (None, None) => None,
     }
 }
+
+/// Append `value` to a launchd plist as an indented `<string>` element.
+///
+/// Escaped because paths and tokens may contain `&` or `<`, which would make
+/// the whole plist unparseable.
+pub fn push_plist_string(out: &mut String, value: &str) {
+    out.push_str("\t\t<string>");
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+    out.push_str("</string>\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plist_strings_are_xml_escaped() {
+        let mut out = String::new();
+        push_plist_string(&mut out, "a&b<c>\"d\"");
+        assert_eq!(out, "\t\t<string>a&amp;b&lt;c&gt;\"d\"</string>\n");
+    }
+}

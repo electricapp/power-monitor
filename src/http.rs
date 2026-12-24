@@ -7,6 +7,7 @@
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Max bytes accepted in the request head before giving up. Anything larger
 /// than this is either a malformed client or a probe.
@@ -40,16 +41,27 @@ pub fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Permit> {
 /// Default cap for concurrent HTTP connection handlers per server.
 pub const MAX_INFLIGHT: usize = 16;
 
-/// Read from `stream` into a fresh buffer until `\r\n\r\n` is seen, EOF, or
-/// [`MAX_HEADER_BYTES`] is reached. Returns the bytes read so far.
+/// Longest a client may take to send its whole request head. The socket's read
+/// timeout only bounds each individual read, so without this a client sending
+/// one byte at a time could hold a handler slot for hours.
+const HEAD_DEADLINE: Duration = Duration::from_secs(15);
+
+/// Read from `stream` into a fresh buffer until `\r\n\r\n` is seen, EOF,
+/// [`MAX_HEADER_BYTES`] is reached, or [`HEAD_DEADLINE`] passes. Returns the
+/// bytes read so far.
 pub fn read_request_head(stream: &mut impl Read) -> Vec<u8> {
+    read_head_within(stream, HEAD_DEADLINE)
+}
+
+fn read_head_within(stream: &mut impl Read, deadline: Duration) -> Vec<u8> {
+    let started = Instant::now();
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     // High-water mark of bytes already scanned for the terminator. Each new
     // chunk only re-checks from `scanned - 3`, so a terminator straddling a
     // read boundary is still caught while the search stays O(total bytes).
     let mut scanned = 0usize;
-    while buf.len() < MAX_HEADER_BYTES {
+    while buf.len() < MAX_HEADER_BYTES && started.elapsed() < deadline {
         // Never read more than the remaining budget, so `buf` is capped at
         // exactly MAX_HEADER_BYTES rather than overshooting by up to a chunk.
         let want = (MAX_HEADER_BYTES - buf.len()).min(chunk.len());
@@ -119,31 +131,104 @@ pub fn constant_time_eq(presented: Option<&str>, expected: &str) -> bool {
     diff == 0
 }
 
+/// Value of the `Authorization` header of a raw request, if there is one.
+fn authorization(buf: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(buf).ok()?;
+    text.split("\r\n")
+        .take_while(|line| !line.is_empty()) // end of headers
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .map(|(_, value)| value.trim())
+}
+
 /// Look for a bearer token in the `Authorization` header of a raw request.
 ///
 /// Case-insensitive on the header name, trims whitespace around the token.
 /// Returns `None` if the header is absent or malformed.
 pub fn extract_bearer(buf: &[u8]) -> Option<&str> {
-    let text = std::str::from_utf8(buf).ok()?;
-    for line in text.split("\r\n") {
-        if line.is_empty() {
-            break; // end of headers
-        }
-        // Skip the request line and any malformed header without a colon.
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
+    authorization(buf)?.strip_prefix("Bearer ").map(str::trim)
+}
+
+/// The password from an HTTP Basic `Authorization` header. The user name is
+/// ignored.
+fn extract_basic_password(buf: &[u8]) -> Option<String> {
+    let (scheme, credentials) = authorization(buf)?.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = String::from_utf8(decode_base64(credentials.trim())?).ok()?;
+    let (_user, password) = decoded.split_once(':')?;
+    Some(password.to_string())
+}
+
+fn decode_base64(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim_end_matches('=');
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut pending, mut bits) = (0u32, 0u32);
+    for b in s.bytes() {
+        let value = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
         };
-        if name.eq_ignore_ascii_case("authorization") {
-            let value = value.trim();
-            return value.strip_prefix("Bearer ").map(str::trim);
+        pending = (pending << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((pending >> bits) as u8);
+            pending &= (1 << bits) - 1;
         }
     }
-    None
+    Some(out)
+}
+
+/// Whether a request to the dashboard carries `token`: as a bearer token, or as
+/// the password of HTTP Basic auth. A browser can't be told to send a bearer
+/// token, but it asks for a Basic password by itself and then sends it with
+/// every request to the site, including the event stream.
+pub fn dashboard_authorized(buf: &[u8], token: &str) -> bool {
+    constant_time_eq(extract_bearer(buf), token)
+        || constant_time_eq(extract_basic_password(buf).as_deref(), token)
+}
+
+/// A `401` that makes browsers prompt for the password.
+pub fn dashboard_unauthorized() -> Vec<u8> {
+    let body = "{\"error\":\"unauthorized\"}";
+    format!(
+        "HTTP/1.1 401 Unauthorized\r\n\
+         WWW-Authenticate: Basic realm=\"power-monitor (any user name, token as password)\", charset=\"UTF-8\"\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {body}",
+        body.len()
+    )
+    .into_bytes()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client dripping one byte per read must be cut off by total time, since
+    /// no single read ever times out.
+    #[test]
+    fn dripping_client_is_cut_off_at_the_deadline() {
+        struct Drip;
+        impl Read for Drip {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(1));
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        let head = read_head_within(&mut Drip, Duration::from_millis(20));
+        assert!(!head.is_empty() && head.len() <= 20, "read {}", head.len());
+    }
 
     #[test]
     fn extract_path_basic() {
@@ -188,6 +273,43 @@ mod tests {
     fn extract_bearer_wrong_scheme_returns_none() {
         let req = b"GET / HTTP/1.1\r\nAuthorization: Basic ZGVtbw==\r\n\r\n";
         assert!(extract_bearer(req).is_none());
+    }
+
+    fn with_auth(value: &str) -> Vec<u8> {
+        format!("GET / HTTP/1.1\r\nHost: x\r\nAuthorization: {value}\r\n\r\n").into_bytes()
+    }
+
+    #[test]
+    fn dashboard_accepts_the_token_as_bearer_or_basic_password() {
+        // base64 of "me:s3cret", ":s3cret" and "me:s3cret:x".
+        for ok in ["Bearer s3cret", "Basic bWU6czNjcmV0", "basic OnMzY3JldA=="] {
+            assert!(dashboard_authorized(&with_auth(ok), "s3cret"), "{ok}");
+        }
+        assert!(dashboard_authorized(
+            &with_auth("Basic bWU6czNjcmV0Ong="),
+            "s3cret:x"
+        ));
+        for bad in [
+            "Bearer nope",
+            "Basic bWU6bm9wZQ==", // me:nope
+            "Basic czNjcmV0",     // s3cret, no colon
+            "Basic czNjcmV0Og==", // s3cret: (token as user name)
+            "Basic !!!!",
+            "Basic",
+            "s3cret",
+        ] {
+            assert!(!dashboard_authorized(&with_auth(bad), "s3cret"), "{bad}");
+        }
+        assert!(!dashboard_authorized(b"GET / HTTP/1.1\r\n\r\n", "s3cret"));
+    }
+
+    #[test]
+    fn base64_decodes_every_padding_length() {
+        for (encoded, want) in [("", ""), ("eA==", "x"), ("aGk=", "hi"), ("Y2F0", "cat")] {
+            assert_eq!(decode_base64(encoded).as_deref(), Some(want.as_bytes()));
+        }
+        assert_eq!(decode_base64("+/8="), Some(vec![0xFB, 0xFF]));
+        assert_eq!(decode_base64("Y2 F0"), None);
     }
 
     #[test]

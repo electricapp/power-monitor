@@ -22,8 +22,8 @@ typedef struct {
     float    gpu_power;   // watts, IOReport GPU delta
     float    ane_power;   // watts, Apple Neural Engine
     float    dram_power;  // watts, memory subsystem
-    float    cpu_temp;    // °C, max across Tp01..Tp0f (NaN if rail gated)
-    float    gpu_temp;    // °C, max across Tg0a..Tg0f (NaN if rail gated)
+    float    cpu_temp;    // °C, hottest CPU core sensor (NaN if rail gated)
+    float    gpu_temp;    // °C, hottest GPU die sensor (NaN if rail gated)
     float    pcpu_util;   // 0..1
     uint32_t pcpu_mhz;
     float    ecpu_util;   // 0..1

@@ -27,7 +27,7 @@ fn main() {
 | Type                           | Source                            | What it provides                                                     |
 | ------------------------------ | --------------------------------- | -------------------------------------------------------------------- |
 | `Smc`                          | AppleSMC (IOKit)                  | Power rails, 11 temperature sensors, fans, voltage, current, battery |
-| `Smc::read_per_core_cpu_temps` | AppleSMC                          | Per-core CPU temperatures (`Tp01`..`Tp0g`) as a `Vec<f32>`           |
+| `Smc::read_per_core_cpu_temps` | AppleSMC                          | Every CPU core temperature sensor (`Tp*`) as a `Vec<f32>`            |
 | `EnergySampler`                | IOReport Energy Model             | Per-component watts: CPU clusters, GPU, ANE, DRAM, display, ISP      |
 | `EnergyAccumulator`            | fold `EnergyReading`              | Cumulative joules + time-weighted average watts across many samples  |
 | `MultiGroupSampler`            | IOReport multi-group              | Energy Model + CPU Stats + GPU Stats in one subscription handle      |
@@ -112,6 +112,8 @@ Design notes:
 - **Optional bearer auth.** `--auth <token>` on `serve` requires
   `Authorization: Bearer <token>` on every request; `collect` forwards the
   same token to each agent and enforces it on its own dashboard endpoint.
+  Opening the dashboard in a browser prompts for it: any user name, with the
+  token as the password.
 
 Per-host CPU overhead of the agent is <1% on M5 at 1 Hz sampling (the sample
 path is zero-allocation after warm-up). Per-poll network traffic is ~800 bytes.
@@ -143,7 +145,12 @@ open http://collector-host:8080/
 `--tailnet` shells out to `tailscale status` on startup, pulls every online
 peer from the tabular output, and populates the host list automatically.
 Adding a 26th Mac is just `tailscale up` on the new machine plus a
-collector restart.
+collector restart. An installed collector repeats the lookup every time it
+starts:
+
+```bash
+launchctl kickstart -k gui/$(id -u)/com.power-monitor-collect
+```
 
 Three reasons Tailscale is _nicer_ than a flat LAN for this:
 

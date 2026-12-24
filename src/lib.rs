@@ -49,6 +49,7 @@
 #![cfg(target_os = "macos")]
 
 pub mod event;
+mod fan;
 pub mod ffi;
 pub mod ioreport;
 pub mod memory;
@@ -95,6 +96,9 @@ const SMC_CMD_READ_BYTES: u8 = 5;
 const SMC_CMD_GET_KEY_FROM_INDEX: u8 = 8;
 const SMC_CMD_READ_KEYINFO: u8 = 9;
 
+/// `kIOReturnUnderrun` — the driver returned less data than expected.
+const KIO_RETURN_UNDERRUN: IOReturn = 0xE000_02E7_u32 as i32;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SmcKeyData {
@@ -115,6 +119,17 @@ struct SmcKeyInfoData {
     data_size: u32,
     data_type: u32,
     data_attributes: u8,
+}
+
+impl SmcKeyData {
+    /// A zeroed request for `command` on `key`.
+    fn request(command: u8, key: u32) -> Self {
+        // SAFETY: every field is a plain integer or integer array.
+        let mut req = unsafe { mem::zeroed::<Self>() };
+        req.key = key;
+        req.data8 = command;
+        req
+    }
 }
 
 unsafe extern "C" {
@@ -147,11 +162,10 @@ const fn four_cc(s: &[u8; 4]) -> u32 {
 
 /// How to interpret raw SMC bytes as an `f32`.
 ///
-/// Endianness on Apple Silicon SMC: float / fixed-point types (`flt `, `sp78`,
-/// `ioft`) are little-endian; integer types (`ui16`, `si16`, `ui32`) are
-/// big-endian. This is the inverse of the Intel-era macOS SMC convention and
-/// is verified against known SMC readings (see crate-level tests).
-#[derive(Clone, Copy, Debug)]
+/// Float / fixed-point types (`flt `, `sp78`, `ioft`) are always little-endian
+/// on Apple Silicon. Multi-byte integers come in **both** byte orders; see
+/// [`Endian::of_key`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Decoder {
     /// IEEE 754 single-precision, little-endian (`flt `).
     Flt,
@@ -161,15 +175,77 @@ enum Decoder {
     Ioft,
     /// Unsigned 8-bit integer (`ui8 `).
     Ui8,
-    /// Unsigned 16-bit integer, big-endian (`ui16`).
-    Ui16,
-    /// Signed 16-bit integer, big-endian (`si16`).
-    Si16,
-    /// Unsigned 32-bit integer, big-endian (`ui32`).
-    Ui32,
+    /// Unsigned 16-bit integer (`ui16`).
+    Ui16(Endian),
+    /// Signed 16-bit integer (`si16`).
+    Si16(Endian),
+    /// Unsigned 32-bit integer (`ui32`).
+    Ui32(Endian),
+    /// Signed 32-bit integer (`si32`).
+    Si32(Endian),
+}
+
+/// Byte order of a multi-byte integer key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Endian {
+    Little,
+    Big,
+}
+
+/// Key attribute bit marking an integer key as little-endian.
+///
+/// Undocumented, inferred on an M5: 79 of the 82 integer keys whose byte order
+/// is evident from their value follow it.
+const SMC_ATTR_LITTLE_ENDIAN: u8 = 0x04;
+
+impl Endian {
+    /// Byte order of the integer key `key`.
+    ///
+    /// Keys the Linux driver for Apple's SMC (`macsmc`) knows about follow its
+    /// rules, which are tested on more chips than we have: `#KEY` is
+    /// big-endian, and battery keys are little-endian except `B0RM`, which was
+    /// big-endian before system firmware 27. Others go by their attributes.
+    fn of_key(key: u32, attributes: u8, firmware_27: bool) -> Self {
+        let little = match &key.to_be_bytes() {
+            b"#KEY" => false,
+            b"B0RM" => firmware_27,
+            [b'B', b'0', ..] => true,
+            _ => attributes & SMC_ATTR_LITTLE_ENDIAN != 0,
+        };
+        if little { Endian::Little } else { Endian::Big }
+    }
+
+    /// Convert between this byte order and native. Its own inverse, so it
+    /// serves both decoding and encoding.
+    fn order<const N: usize>(self, mut bytes: [u8; N]) -> [u8; N] {
+        let native = if cfg!(target_endian = "little") {
+            Endian::Little
+        } else {
+            Endian::Big
+        };
+        if self != native {
+            bytes.reverse();
+        }
+        bytes
+    }
 }
 
 impl Decoder {
+    /// Pick the decoder for an SMC type code, or `None` if it's unsupported.
+    fn for_type(data_type: [u8; 4], endian: Endian) -> Option<Self> {
+        Some(match &data_type {
+            b"flt " => Decoder::Flt,
+            b"sp78" => Decoder::Sp78,
+            b"ioft" => Decoder::Ioft,
+            b"ui8 " => Decoder::Ui8,
+            b"ui16" => Decoder::Ui16(endian),
+            b"si16" => Decoder::Si16(endian),
+            b"ui32" => Decoder::Ui32(endian),
+            b"si32" => Decoder::Si32(endian),
+            _ => return None,
+        })
+    }
+
     fn decode(self, bytes: &[u8; 32]) -> f32 {
         match self {
             Decoder::Flt => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
@@ -178,9 +254,14 @@ impl Decoder {
                 u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32 / 65536.0
             }
             Decoder::Ui8 => bytes[0] as f32,
-            Decoder::Ui16 => u16::from_be_bytes([bytes[0], bytes[1]]) as f32,
-            Decoder::Si16 => i16::from_be_bytes([bytes[0], bytes[1]]) as f32,
-            Decoder::Ui32 => u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32,
+            Decoder::Ui16(e) => u16::from_ne_bytes(e.order([bytes[0], bytes[1]])) as f32,
+            Decoder::Si16(e) => i16::from_ne_bytes(e.order([bytes[0], bytes[1]])) as f32,
+            Decoder::Ui32(e) => {
+                u32::from_ne_bytes(e.order([bytes[0], bytes[1], bytes[2], bytes[3]])) as f32
+            }
+            Decoder::Si32(e) => {
+                i32::from_ne_bytes(e.order([bytes[0], bytes[1], bytes[2], bytes[3]])) as f32
+            }
         }
     }
 
@@ -190,9 +271,18 @@ impl Decoder {
             Decoder::Sp78 => bytes[..2].copy_from_slice(&((value * 256.0) as i16).to_le_bytes()),
             Decoder::Ioft => bytes[..4].copy_from_slice(&((value * 65536.0) as u32).to_le_bytes()),
             Decoder::Ui8 => bytes[0] = value as u8,
-            Decoder::Ui16 => bytes[..2].copy_from_slice(&(value as u16).to_be_bytes()),
-            Decoder::Si16 => bytes[..2].copy_from_slice(&(value as i16).to_be_bytes()),
-            Decoder::Ui32 => bytes[..4].copy_from_slice(&(value as u32).to_be_bytes()),
+            Decoder::Ui16(e) => {
+                bytes[..2].copy_from_slice(&e.order((value as u16).to_ne_bytes()));
+            }
+            Decoder::Si16(e) => {
+                bytes[..2].copy_from_slice(&e.order((value as i16).to_ne_bytes()));
+            }
+            Decoder::Ui32(e) => {
+                bytes[..4].copy_from_slice(&e.order((value as u32).to_ne_bytes()));
+            }
+            Decoder::Si32(e) => {
+                bytes[..4].copy_from_slice(&e.order((value as i32).to_ne_bytes()));
+            }
         }
     }
 }
@@ -252,23 +342,27 @@ const K_IC0C: usize = 34; // CPU core current
 const K_IG0C: usize = 35; // GPU core current
 // Battery (all absent / zero on non-portable hardware)
 const K_B0AV: usize = 36; // voltage, mV
-const K_B0DC: usize = 37; // current, mA  (negative = charging)
+const K_B0AC: usize = 37; // current, mA  (negative = discharging)
 const K_B0AP: usize = 38; // average power, mW (negative = discharging)
 const K_B0RM: usize = 39; // remaining capacity, mAh
 const K_B0FC: usize = 40; // full-charge capacity, mAh
 
 const KEY_COUNT: usize = 41;
 
-/// Per-core CPU die temp sensors (`Tp01`..`Tp0f`).
-const CPU_CORE_TEMP_KEYS: [&[u8; 4]; 15] = [
-    b"Tp01", b"Tp02", b"Tp03", b"Tp04", b"Tp05", b"Tp06", b"Tp07", b"Tp08", b"Tp09", b"Tp0a",
-    b"Tp0b", b"Tp0c", b"Tp0d", b"Tp0e", b"Tp0f",
-];
+/// Prefixes of the CPU core temperature sensors. The first group with any key
+/// present is used in full.
+///
+/// Which keys exist differs on every chip, but the prefixes don't: `Tp` is the
+/// performance cores, always the hottest. M3 has no `Tp`; its cores are under
+/// `Te`, `Tf0` and `Tf4`.
+const CPU_TEMP_PREFIXES: [&[&[u8]]; 2] = [&[b"Tp"], &[b"Te", b"Tf0", b"Tf4"]];
 
-/// GPU die temp sensors. Population varies by SKU.
-// TODO(model-aware): widen this per-SKU using a calibrated map (M5 Pro/Max
-// populate more Tg* keys; some chips also expose Te0T as a useful proxy).
-const GPU_DIE_TEMP_KEYS: [&[u8; 4]; 5] = [b"Tg0a", b"Tg0b", b"Tg0c", b"Tg0d", b"Tg0f"];
+/// Prefixes of the GPU die temperature sensors, chosen the same way.
+const GPU_TEMP_PREFIXES: [&[&[u8]]; 2] = [&[b"Tg"], &[b"Tf1", b"Tf2"]];
+
+/// Hottest reading believed, in °C. Silicon throttles well below this, so
+/// anything above is not a temperature.
+const MAX_PLAUSIBLE_TEMP: f32 = 125.0;
 
 /// Max of present readings, `f32::NAN` when all inputs are `None`.
 fn max_present(reads: impl IntoIterator<Item = Option<f32>>) -> f32 {
@@ -285,7 +379,7 @@ const ALL_KEYS: [&[u8; 4]; KEY_COUNT] = [
     // voltage
     b"VP0R", b"VD0R", b"VC0C", b"VG0C", // current
     b"ID0R", b"IC0C", b"IG0C", // battery
-    b"B0AV", b"B0DC", b"B0AP", b"B0RM", b"B0FC",
+    b"B0AV", b"B0AC", b"B0AP", b"B0RM", b"B0FC",
 ];
 
 // ── Error ─────────────────────────────────────────────────────────────────────
@@ -320,7 +414,8 @@ pub enum SmcWriteError {
     /// The SMC key does not exist on this hardware or uses an unsupported type.
     KeyNotFound,
     /// `IOConnectCallStructMethod` failed with the given `kern_return_t` code.
-    /// Common cause: writing without root privileges.
+    /// Common cause: writing without root privileges. Small positive codes are
+    /// the SMC's own in-band status (e.g. `0x84` = key not found).
     IoError(i32),
     /// The value to write is non-finite (NaN/±∞) or otherwise outside the safe
     /// range for the key. Rejected before touching hardware — e.g. refusing to
@@ -357,10 +452,11 @@ pub struct Smc {
     // Arbitrary-key resolution cache for `read_f32`. Populated lazily; absent
     // keys are stored as `None` so the two-call resolve path isn't repeated.
     cache: RefCell<HashMap<u32, Option<ResolvedKey>>>,
-    // Per-core CPU + GPU die temp sensors that responded at probe time. Skips
-    // absent keys on the hot path — M4 base populates ~10 of 15 Tp* and 1 of 5 Tg*.
+    // CPU core + GPU die temp sensors found at `open()`.
     cpu_temp_keys: Vec<ResolvedKey>,
     gpu_temp_keys: Vec<ResolvedKey>,
+    /// System firmware 27 or later, which changed `B0RM`'s byte order.
+    firmware_27: bool,
 }
 
 // SAFETY: IOConnectT is a Mach port that is safe to move across threads.
@@ -368,7 +464,7 @@ pub struct Smc {
 unsafe impl Send for Smc {}
 
 impl Smc {
-    /// Open the SMC and pre-resolve all keys. One-time cost (~82 kernel calls).
+    /// Open the SMC and pre-resolve all keys. One-time cost (~200 kernel calls).
     pub fn open() -> Result<Self, SmcError> {
         let conn = unsafe {
             let matching = IOServiceMatching(c"AppleSMC".as_ptr() as *const u8);
@@ -396,20 +492,20 @@ impl Smc {
             cache: RefCell::new(HashMap::new()),
             cpu_temp_keys: Vec::new(),
             gpu_temp_keys: Vec::new(),
+            firmware_27: false,
         };
+        // How the Linux driver tells: this key shrank from 4 bytes to 1. Must
+        // come before anything is resolved.
+        smc.firmware_27 = smc
+            .lookup(four_cc(b"BCF0"))
+            .is_some_and(|info| info.data_size == 1);
 
         for (i, key_bytes) in ALL_KEYS.iter().enumerate() {
             smc.keys[i] = smc.resolve_key(key_bytes);
         }
 
-        smc.cpu_temp_keys = CPU_CORE_TEMP_KEYS
-            .iter()
-            .filter_map(|k| smc.resolve_key(k))
-            .collect();
-        smc.gpu_temp_keys = GPU_DIE_TEMP_KEYS
-            .iter()
-            .filter_map(|k| smc.resolve_key(k))
-            .collect();
+        smc.cpu_temp_keys = smc.find_sensors(&CPU_TEMP_PREFIXES);
+        smc.gpu_temp_keys = smc.find_sensors(&GPU_TEMP_PREFIXES);
 
         Ok(smc)
     }
@@ -422,42 +518,47 @@ impl Smc {
         self.read_resolved(rk).unwrap_or(0.0)
     }
 
-    /// Execute a single SMC read for an already-resolved key. Returns `None`
-    /// when the kernel call fails (distinct from a key legitimately reading 0).
-    #[inline]
-    fn read_resolved(&self, rk: ResolvedKey) -> Option<f32> {
-        unsafe {
-            let mut req = mem::zeroed::<SmcKeyData>();
-            req.key = rk.key;
-            req.key_info.data_size = rk.data_size;
-            req.data8 = SMC_CMD_READ_BYTES;
-
-            let mut output = mem::MaybeUninit::<SmcKeyData>::uninit();
-            let mut output_size = mem::size_of::<SmcKeyData>();
-            let kr = IOConnectCallStructMethod(
+    /// Issue one SMC command. Every read, write and lookup goes through here so
+    /// all three ways it can fail are always checked: the mach call itself, a
+    /// short reply, and the SMC's in-band status. The last matters most —
+    /// AppleSMC returns mach success with a non-zero `result` (e.g. `0x84` =
+    /// key not found) when the operation didn't happen.
+    fn call(&self, req: &SmcKeyData) -> Result<SmcKeyData, i32> {
+        const SIZE: usize = mem::size_of::<SmcKeyData>();
+        // SAFETY: `SmcKeyData` is plain integers, so all-zero is valid, and
+        // both pointers cover `SIZE` bytes for the duration of the call.
+        let mut out = unsafe { mem::zeroed::<SmcKeyData>() };
+        let mut out_size = SIZE;
+        let kr = unsafe {
+            IOConnectCallStructMethod(
                 self.conn,
                 KERNEL_INDEX_SMC,
-                &req,
-                mem::size_of::<SmcKeyData>(),
-                output.as_mut_ptr(),
-                &mut output_size,
-            );
-            // The kernel writes the actual returned byte count back into
-            // `output_size`; a short struct means the fields below are partly
-            // uninitialised, so treat it as a failed read.
-            if kr != 0 || output_size < mem::size_of::<SmcKeyData>() {
-                return None;
-            }
-            // SAFETY: a full-size struct was returned on success.
-            let out = output.assume_init_ref();
-            // AppleSMC reports an in-band status even when the mach call
-            // succeeds (e.g. 0x84 = key-not-found, 0x85 = bad argument). A
-            // non-zero `result` means `bytes` is not a valid reading.
-            if out.result != 0 {
-                return None;
-            }
-            Some(rk.decoder.decode(&out.bytes))
+                req,
+                SIZE,
+                &mut out,
+                &mut out_size,
+            )
+        };
+        if kr != 0 {
+            return Err(kr);
         }
+        if out_size < SIZE {
+            return Err(KIO_RETURN_UNDERRUN);
+        }
+        if out.result != 0 {
+            return Err(i32::from(out.result));
+        }
+        Ok(out)
+    }
+
+    /// Execute a single SMC read for an already-resolved key. Returns `None`
+    /// when the read fails (distinct from a key legitimately reading 0).
+    #[inline]
+    fn read_resolved(&self, rk: ResolvedKey) -> Option<f32> {
+        let mut req = SmcKeyData::request(SMC_CMD_READ_BYTES, rk.key);
+        req.key_info.data_size = rk.data_size;
+        let out = self.call(&req).ok()?;
+        Some(rk.decoder.decode(&out.bytes))
     }
 
     /// Read an arbitrary SMC key by its four-CC code.
@@ -468,7 +569,7 @@ impl Smc {
     ///
     /// Supported SMC data types: `flt ` (IEEE 754 float), `sp78` (signed 8.8
     /// fixed-point), `ioft` (unsigned 16.16 fixed-point), `ui8`, `ui16`, `si16`,
-    /// `ui32`. Keys using other types return `None`.
+    /// `ui32`, `si32`. Keys using other types return `None`.
     ///
     /// Returns `None` if the key is absent on this hardware or uses an unsupported type.
     pub fn read_f32(&self, key: &[u8; 4]) -> Option<f32> {
@@ -482,28 +583,14 @@ impl Smc {
         resolved.and_then(|rk| self.read_resolved(rk))
     }
 
-    /// Write a resolved key. One kernel call. Returns `Err(kern_return_t)` on failure.
+    /// Write a resolved key. One kernel call. Returns `Err` with the
+    /// `kern_return_t` or SMC status on failure.
     fn write_resolved(&self, rk: ResolvedKey, value: f32) -> Result<(), i32> {
-        unsafe {
-            let mut req = mem::zeroed::<SmcKeyData>();
-            req.key = rk.key;
-            req.key_info.data_size = rk.data_size;
-            req.key_info.data_type = rk.data_type;
-            req.data8 = SMC_CMD_WRITE_BYTES;
-            rk.decoder.encode(value, &mut req.bytes);
-
-            let mut output = mem::MaybeUninit::<SmcKeyData>::uninit();
-            let mut output_size = mem::size_of::<SmcKeyData>();
-            let kr = IOConnectCallStructMethod(
-                self.conn,
-                KERNEL_INDEX_SMC,
-                &req,
-                mem::size_of::<SmcKeyData>(),
-                output.as_mut_ptr(),
-                &mut output_size,
-            );
-            if kr != 0 { Err(kr) } else { Ok(()) }
-        }
+        let mut req = SmcKeyData::request(SMC_CMD_WRITE_BYTES, rk.key);
+        req.key_info.data_size = rk.data_size;
+        req.key_info.data_type = rk.data_type;
+        rk.decoder.encode(value, &mut req.bytes);
+        self.call(&req).map(|_| ())
     }
 
     /// Write a value to an arbitrary SMC key by its four-CC code.
@@ -550,29 +637,11 @@ impl Smc {
     ///
     /// Iterate from `0..key_count()` to enumerate every available SMC key.
     pub fn key_at_index(&self, index: u32) -> Option<[u8; 4]> {
-        unsafe {
-            let mut req = mem::zeroed::<SmcKeyData>();
-            req.data32 = index;
-            req.data8 = SMC_CMD_GET_KEY_FROM_INDEX;
-
-            let mut output = mem::MaybeUninit::<SmcKeyData>::uninit();
-            let mut output_size = mem::size_of::<SmcKeyData>();
-            let kr = IOConnectCallStructMethod(
-                self.conn,
-                KERNEL_INDEX_SMC,
-                &req,
-                mem::size_of::<SmcKeyData>(),
-                output.as_mut_ptr(),
-                &mut output_size,
-            );
-            if kr != 0 {
-                return None;
-            }
-            let key_u32 = output.assume_init_ref().key;
-            if key_u32 == 0 {
-                return None;
-            }
-            Some(key_u32.to_be_bytes())
+        let mut req = SmcKeyData::request(SMC_CMD_GET_KEY_FROM_INDEX, 0);
+        req.data32 = index;
+        match self.call(&req).ok()?.key {
+            0 => None,
+            key => Some(key.to_be_bytes()),
         }
     }
 
@@ -584,37 +653,48 @@ impl Smc {
         (0..count).filter_map(|i| self.key_at_index(i)).collect()
     }
 
+    /// Every key starting with `prefix`. The SMC keeps its keys sorted, so this
+    /// takes a dozen calls to find the first instead of listing thousands.
+    fn keys_with_prefix(&self, prefix: &[u8]) -> Vec<[u8; 4]> {
+        let count = self.key_count();
+        let (mut low, mut high) = (0, count);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            match self.key_at_index(mid) {
+                Some(key) if &key[..] < prefix => low = mid + 1,
+                Some(_) => high = mid,
+                None => return Vec::new(),
+            }
+        }
+        (low..count)
+            .map_while(|i| self.key_at_index(i))
+            .take_while(|key| key.starts_with(prefix))
+            .collect()
+    }
+
+    /// Resolve the sensors of the first group that has any.
+    fn find_sensors(&self, groups: &[&[&[u8]]]) -> Vec<ResolvedKey> {
+        groups
+            .iter()
+            .map(|prefixes| {
+                prefixes
+                    .iter()
+                    .flat_map(|prefix| self.keys_with_prefix(prefix))
+                    .filter_map(|key| self.resolve_key(&key))
+                    .collect::<Vec<_>>()
+            })
+            .find(|keys| !keys.is_empty())
+            .unwrap_or_default()
+    }
+
     /// Return raw key metadata: `(data_size, data_type_fourcc, data_attributes)`.
     pub fn key_info(&self, key: &[u8; 4]) -> Option<(u32, [u8; 4], u8)> {
-        let key_u32 = four_cc(key);
-        unsafe {
-            let mut req = mem::zeroed::<SmcKeyData>();
-            req.key = key_u32;
-            req.data8 = SMC_CMD_READ_KEYINFO;
-
-            let mut output = mem::MaybeUninit::<SmcKeyData>::uninit();
-            let mut output_size = mem::size_of::<SmcKeyData>();
-            let kr = IOConnectCallStructMethod(
-                self.conn,
-                KERNEL_INDEX_SMC,
-                &req,
-                mem::size_of::<SmcKeyData>(),
-                output.as_mut_ptr(),
-                &mut output_size,
-            );
-            if kr != 0 {
-                return None;
-            }
-            let info = output.assume_init_ref().key_info;
-            if info.data_size == 0 {
-                return None;
-            }
-            Some((
-                info.data_size,
-                info.data_type.to_be_bytes(),
-                info.data_attributes,
-            ))
-        }
+        let info = self.lookup(four_cc(key))?;
+        Some((
+            info.data_size,
+            info.data_type.to_be_bytes(),
+            info.data_attributes,
+        ))
     }
 
     // ── Grouped reads ────────────────────────────────────────────────────────
@@ -630,9 +710,13 @@ impl Smc {
     /// Rail-off sentinels (negative on Apple Silicon) pass through verbatim
     /// — caller is responsible for filtering implausible values.
     pub fn read_cpu_gpu_temps(&self) -> (f32, f32) {
-        let cpu = max_present(self.cpu_temp_keys.iter().map(|k| self.read_resolved(*k)));
-        let gpu = max_present(self.gpu_temp_keys.iter().map(|k| self.read_resolved(*k)));
-        (cpu, gpu)
+        let hottest = |keys: &[ResolvedKey]| {
+            max_present(
+                keys.iter()
+                    .map(|&key| self.read_resolved(key).filter(|t| *t <= MAX_PLAUSIBLE_TEMP)),
+            )
+        };
+        (hottest(&self.cpu_temp_keys), hottest(&self.gpu_temp_keys))
     }
 
     /// Read all power-rail sensors (9 keys).
@@ -726,7 +810,10 @@ impl Smc {
     pub fn read_battery(&mut self) -> BatteryReading {
         BatteryReading {
             voltage_mv: self.read(K_B0AV),
-            current_ma: self.read(K_B0DC),
+            // The gauge reports discharge as negative; the public field is the
+            // other way round. Subtracting (not negating) keeps 0 from
+            // becoming -0 on desktops.
+            current_ma: 0.0 - self.read(K_B0AC),
             power_mw: self.read(K_B0AP),
             remaining_mah: self.read(K_B0RM),
             full_charge_mah: self.read(K_B0FC),
@@ -745,9 +832,9 @@ impl Smc {
         }
     }
 
-    /// Read per-core CPU temperatures from the `Tp01..Tp0f` sensors that
-    /// resolved at `Smc::open`. Returns exactly one entry per resolved key,
-    /// in ascending key order. Length depends on SKU.
+    /// Read every CPU core temperature sensor (`Tp*`) found at `Smc::open`.
+    /// Returns exactly one entry per sensor, in ascending key order. The number
+    /// depends on the chip and is not the core count.
     pub fn read_per_core_cpu_temps(&self) -> Vec<f32> {
         self.cpu_temp_keys
             .iter()
@@ -776,106 +863,63 @@ impl Smc {
         }
     }
 
-    /// Force all fans to their hardware maximum RPM.
+    /// Force all fans to their hardware maximum RPM. **Requires root privileges.**
     ///
-    /// Sets each fan to forced mode (`F0md`/`F1md` = 1) then writes the
-    /// max RPM as the target. **Requires root privileges.**
+    /// Immediate on M5. On M1–M4 macOS has to be made to release the fans first,
+    /// so this blocks for a few seconds, and up to about 40 if that fails.
     ///
     /// On any failure mid-sequence, best-effort restores automatic control so
     /// a fan is never left stranded in forced mode. (A `SIGKILL` or crash while
     /// forced cannot be cleaned up from userspace — the fan holds its forced
     /// state until the OS thermal manager reclaims it.)
     pub fn set_fans_max(&self) -> Result<(), SmcWriteError> {
-        const MODE: [&[u8; 4]; 2] = [b"F0md", b"F1md"];
-        const TARGET: [&[u8; 4]; 2] = [b"F0Tg", b"F1Tg"];
-        let count = self.fan_count() as usize;
-        for i in 0..count {
-            let max_rpm = self.fan_max_rpm(i as u8);
-            // If the max-RPM key is absent or its read failed, `fan_max_rpm`
-            // returns 0.0 (or NaN). Forcing the fan to manual mode and then
-            // commanding that value would pin the fan *off* under thermal load —
-            // the opposite of "max". Refuse before touching forced mode so the
-            // OS thermal manager stays in control.
-            if !max_rpm.is_finite() || max_rpm <= 0.0 {
-                // Best-effort: make sure nothing we did is left forced.
-                let _ = self.set_fans_auto();
-                return Err(SmcWriteError::InvalidValue);
-            }
-            if let Err(e) = self
-                .write_f32(MODE[i], 1.0)
-                .and_then(|()| self.write_f32(TARGET[i], max_rpm))
-            {
-                // Don't leave a half-forced fan behind on partial failure.
-                let _ = self.set_fans_auto();
-                return Err(e);
-            }
-        }
-        Ok(())
+        fan::force_max(self, self.fan_count())
     }
 
-    /// Restore all fans to automatic (OS-controlled) mode.
+    /// Restore all fans to automatic (OS-controlled) mode. **Requires root
+    /// privileges**, unless they are automatic already.
     ///
-    /// Clears forced mode on each fan. **Requires root privileges.**
+    /// Every fan is attempted even if an earlier one fails, so one bad write
+    /// can't leave the other fan forced; the first error is returned.
     pub fn set_fans_auto(&self) -> Result<(), SmcWriteError> {
-        const MODE: [&[u8; 4]; 2] = [b"F0md", b"F1md"];
-        let count = self.fan_count() as usize;
-        for &mode in &MODE[..count] {
-            self.write_f32(mode, 0.0)?;
-        }
-        Ok(())
+        fan::restore_auto(self, self.fan_count())
     }
 
     // ── Internal ─────────────────────────────────────────────────────────────
 
+    /// Fetch a key's metadata, or `None` if the key is absent.
+    fn lookup(&self, key: u32) -> Option<SmcKeyInfoData> {
+        let req = SmcKeyData::request(SMC_CMD_READ_KEYINFO, key);
+        let info = self.call(&req).ok()?.key_info;
+        (info.data_size != 0).then_some(info)
+    }
+
     fn resolve_key(&self, key: &[u8; 4]) -> Option<ResolvedKey> {
-        let key_u32 = four_cc(key);
-        unsafe {
-            let mut req = mem::zeroed::<SmcKeyData>();
-            req.key = key_u32;
-            req.data8 = SMC_CMD_READ_KEYINFO;
+        let key = four_cc(key);
+        let info = self.lookup(key)?;
+        Some(ResolvedKey {
+            key,
+            data_size: info.data_size,
+            data_type: info.data_type,
+            decoder: Decoder::for_type(
+                info.data_type.to_be_bytes(),
+                Endian::of_key(key, info.data_attributes, self.firmware_27),
+            )?,
+        })
+    }
+}
 
-            let mut output = mem::MaybeUninit::<SmcKeyData>::uninit();
-            let mut output_size = mem::size_of::<SmcKeyData>();
-            let kr = IOConnectCallStructMethod(
-                self.conn,
-                KERNEL_INDEX_SMC,
-                &req,
-                mem::size_of::<SmcKeyData>(),
-                output.as_mut_ptr(),
-                &mut output_size,
-            );
-            if kr != 0 || output_size < mem::size_of::<SmcKeyData>() {
-                return None;
-            }
+impl fan::FanPort for Smc {
+    fn read(&self, key: &[u8; 4]) -> Option<f32> {
+        self.read_f32(key)
+    }
 
-            // SAFETY: a full-size struct was returned on success.
-            let out = output.assume_init_ref();
-            if out.result != 0 {
-                return None;
-            }
-            let info = out.key_info;
-            if info.data_size == 0 {
-                return None;
-            }
+    fn write(&self, key: &[u8; 4], value: f32) -> Result<(), SmcWriteError> {
+        self.write_f32(key, value)
+    }
 
-            let decoder = match &info.data_type.to_be_bytes() {
-                b"flt " => Decoder::Flt,
-                b"sp78" => Decoder::Sp78,
-                b"ioft" => Decoder::Ioft,
-                b"ui8 " => Decoder::Ui8,
-                b"ui16" => Decoder::Ui16,
-                b"si16" => Decoder::Si16,
-                b"ui32" => Decoder::Ui32,
-                _ => return None,
-            };
-
-            Some(ResolvedKey {
-                key: key_u32,
-                data_size: info.data_size,
-                data_type: info.data_type,
-                decoder,
-            })
-        }
+    fn pause(&self, duration: std::time::Duration) {
+        std::thread::sleep(duration);
     }
 }
 
@@ -1012,7 +1056,7 @@ pub struct CurrentReading {
 pub struct BatteryReading {
     /// `B0AV` — battery voltage in millivolts.
     pub voltage_mv: f32,
-    /// `B0DC` — current in milliamps. Negative = charging.
+    /// `B0AC` with the sign flipped — current in milliamps. Negative = charging.
     pub current_ma: f32,
     /// `B0AP` — average power in milliwatts. Negative = discharging.
     pub power_mw: f32,
@@ -1228,6 +1272,78 @@ mod tests {
         let e = SmcError::ServiceNotFound;
         let _e2 = e; // Copy
         let _e3 = e; // still usable
+    }
+
+    // ── Decoder ──────────────────────────────────────────────────────────────
+
+    /// Decode raw key bytes the way a live read would.
+    fn decode(
+        key: &[u8; 4],
+        data_type: &[u8; 4],
+        attributes: u8,
+        firmware_27: bool,
+        raw: &[u8],
+    ) -> f32 {
+        let mut bytes = [0u8; 32];
+        bytes[..raw.len()].copy_from_slice(raw);
+        let endian = Endian::of_key(four_cc(key), attributes, firmware_27);
+        Decoder::for_type(*data_type, endian)
+            .unwrap()
+            .decode(&bytes)
+    }
+
+    /// Raw bytes and attributes captured from an M5 MacBook Pro, against what
+    /// `ioreg -rn AppleSmartBattery` reported for the same quantity.
+    #[test]
+    fn integers_decode_in_the_right_byte_order() {
+        // Cycle count: 307. Design capacity: 6249 mAh.
+        assert_eq!(decode(b"B0CT", b"ui16", 0x84, false, &[0x33, 0x01]), 307.0);
+        assert_eq!(decode(b"B0DC", b"ui16", 0x84, false, &[0x69, 0x18]), 6249.0);
+        // Current, negative while discharging.
+        assert_eq!(
+            decode(b"B0AC", b"si16", 0x84, false, &[0x2A, 0xF3]),
+            -3286.0
+        );
+        // Key count.
+        assert_eq!(
+            decode(b"#KEY", b"ui32", 0x80, false, &[0, 0, 0x0A, 0xDA]),
+            2778.0
+        );
+        // Keys nobody has documented go by the attribute bit.
+        assert_eq!(decode(b"AC-I", b"ui16", 0x80, false, &[0x00, 0xA1]), 161.0);
+        assert_eq!(decode(b"F0CR", b"ui16", 0x84, false, &[0x96, 0x00]), 150.0);
+    }
+
+    /// Remaining capacity switched byte order with system firmware 27, and
+    /// battery keys must not depend on the inferred attribute bit.
+    #[test]
+    fn battery_byte_order_depends_on_firmware_not_attributes() {
+        for attributes in [0x80, 0x84, 0x90] {
+            let b0rm = |fw, raw: [u8; 2]| decode(b"B0RM", b"ui16", attributes, fw, &raw);
+            assert_eq!(b0rm(false, [0x14, 0xBA]), 5306.0);
+            assert_eq!(b0rm(true, [0xBA, 0x14]), 5306.0);
+            assert_eq!(
+                decode(b"B0AV", b"ui16", attributes, false, &[0x10, 0x31]),
+                12560.0
+            );
+        }
+    }
+
+    #[test]
+    fn encode_round_trips_in_both_byte_orders() {
+        for endian in [Endian::Little, Endian::Big] {
+            for data_type in [b"ui16", b"si16", b"ui32", b"si32"] {
+                let d = Decoder::for_type(*data_type, endian).unwrap();
+                let mut bytes = [0u8; 32];
+                d.encode(1234.0, &mut bytes);
+                assert_eq!(d.decode(&bytes), 1234.0, "{d:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_types_have_no_decoder() {
+        assert!(Decoder::for_type(*b"ch8*", Endian::Big).is_none());
     }
 
     // ── max_present ──────────────────────────────────────────────────────────

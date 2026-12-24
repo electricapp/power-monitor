@@ -10,7 +10,6 @@ keywords = ["power", "monitoring", "macos", "apple-silicon", "performance"]
 categories = ["os", "hardware-support"]
 documentation = "https://docs.rs/power-monitor"
 repository = "https://github.com/electricapp/power-monitor"
-homepage = "https://github.com/electricapp/power-monitor"
 
 # Keep the published tarball minimal — no Swift menu bar app, no build output,
 # no generated PNGs. Crate consumers only need Rust sources + headers.

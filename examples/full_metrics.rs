@@ -9,7 +9,7 @@ fn main() {
     );
 
     loop {
-        // Blocks for 1 second, averaging 4 sub-windows internally.
+        // Blocks for 1 second, averaging over the whole window.
         let m = sampler.get_metrics(1000);
 
         println!(

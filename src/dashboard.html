@@ -446,9 +446,11 @@
   };
 
   // Convert stale_s to a tile class.
-  const tileClass = (host) => {
+  // Judged against how often the collector polls, not how often the agent
+  // samples: with slow polling a healthy host's data is always a bit old.
+  const tileClass = (host, pollMs) => {
     if (!host.metrics) return 'tile offline';
-    const intervalS = (host.metrics.interval_ms || 1000) / 1000;
+    const intervalS = (pollMs || 1000) / 1000;
     if (host.stale_s == null) return 'tile';
     if (host.stale_s > 10 * intervalS) return 'tile offline';
     if (host.stale_s > 3 * intervalS)  return 'tile stale';
@@ -479,14 +481,14 @@
     modeEl.className = viewMode === 'history' ? 'mode history' : 'mode';
   };
 
-  const upsertTile = (host) => {
+  const upsertTile = (host, pollMs) => {
     let el = tiles.get(host.target);
     if (!el) {
       el = document.createElement('pre');
       grid.appendChild(el);
       tiles.set(host.target, el);
     }
-    el.className = tileClass(host);
+    el.className = tileClass(host, pollMs);
     if (!host.metrics) {
       el.innerHTML = offlineTileHtml(host);
     } else if (viewMode === 'history') {
@@ -501,7 +503,7 @@
     const seen = new Set();
     for (const host of payload.hosts) {
       seen.add(host.target);
-      upsertTile(host);
+      upsertTile(host, payload.poll_interval_ms);
     }
     for (const [target, el] of tiles) {
       if (!seen.has(target)) {

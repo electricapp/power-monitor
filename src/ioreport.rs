@@ -114,6 +114,9 @@ unsafe extern "C" {
     /// Returns a `u64` unit bitmask (NOT a string pointer).
     pub fn IOReportChannelGetUnit(channel: CFDictionaryRef) -> u64;
 
+    /// Unit label (e.g. `"mJ"`, `"nJ"`, `"24Mticks"`) — interior pointer, do NOT CFRelease.
+    pub fn IOReportChannelGetUnitLabel(channel: CFDictionaryRef) -> CFStringRef;
+
     /// Scale a raw integer value from a channel to SI units using the channel's
     /// embedded unit metadata.
     pub fn IOReportScaleValue(channel: CFDictionaryRef, value: i64) -> f64;
@@ -152,6 +155,14 @@ impl Drop for OwnedCf {
 // release once no other references exist. The sampler owns them exclusively.
 unsafe impl Send for OwnedCf {}
 
+/// Everything a sampler owns is an [`OwnedCf`], so `Send` is derived for them
+/// too. Fails to compile if a raw pointer sneaks back in.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<EnergySampler>();
+    assert_send::<MultiGroupSampler>();
+};
+
 /// Allocate a CFString from a nul-terminated byte slice, wrapped in [`OwnedCf`].
 /// Input must contain a trailing `\0` (use `c"..."` literals).
 fn cfstr_from_cstr(bytes: &[u8]) -> Option<OwnedCf> {
@@ -186,6 +197,163 @@ fn cfstr_to_string(s: CFStringRef) -> String {
     let mut buf = [0u8; 128];
     let bytes = cf_to_buf(s, &mut buf);
     std::str::from_utf8(bytes).unwrap_or("").to_owned()
+}
+
+/// Read an energy channel's unit from its label.
+///
+/// The unit is not stored in the channel dictionary, so it has to come from
+/// `IOReportChannelGetUnitLabel`. Units differ between channels in the same
+/// group: on M5 most are mJ, but `GPU Energy` is nJ and the PCIe ports are uJ.
+#[inline]
+fn channel_unit(ch: CFDictionaryRef) -> EnergyUnit {
+    let mut buf = [0u8; 32];
+    let label = cf_to_buf(unsafe { IOReportChannelGetUnitLabel(ch) }, &mut buf);
+    EnergyUnit::from_bytes(label.trim_ascii())
+}
+
+// ── Subscription ─────────────────────────────────────────────────────────────
+
+/// A live IOReport subscription plus the last sample taken from it, from which
+/// successive deltas are computed. Shared by every sampler in this module.
+struct Subscription {
+    sub: OwnedCf,
+    /// Channels actually subscribed to. Null is tolerated by IOReport.
+    subbed: Option<OwnedCf>,
+    prev: OwnedCf,
+    prev_time: Instant,
+    k_channels: OwnedCf,
+}
+
+impl Subscription {
+    /// Subscribe to every channel in `channels` and take a baseline sample.
+    fn new(channels: &OwnedCf) -> Option<Self> {
+        let k_channels = cfstr_from_cstr(CHANNELS_KEY)?;
+        unsafe {
+            // IOReportCreateSubscription requires a mutable copy.
+            let desired = channels.as_ptr() as CFDictionaryRef;
+            let desired = OwnedCf::new(CFDictionaryCreateMutableCopy(
+                std::ptr::null(),
+                CFDictionaryGetCount(desired),
+                desired,
+            ) as CFTypeRef)?;
+
+            let mut subbed: CFMutableDictRef = std::ptr::null_mut();
+            let sub = OwnedCf::new(IOReportCreateSubscription(
+                std::ptr::null(),
+                desired.as_ptr() as CFMutableDictRef,
+                &mut subbed,
+                0,
+                std::ptr::null(),
+            ) as CFTypeRef);
+            let subbed = OwnedCf::new(subbed as CFTypeRef);
+            let sub = sub?;
+
+            let prev_time = Instant::now();
+            let prev = Self::snapshot(&sub, subbed.as_ref())?;
+            Some(Subscription {
+                sub,
+                subbed,
+                prev,
+                prev_time,
+                k_channels,
+            })
+        }
+    }
+
+    fn snapshot(sub: &OwnedCf, subbed: Option<&OwnedCf>) -> Option<OwnedCf> {
+        let subbed = subbed.map_or(std::ptr::null(), OwnedCf::as_ptr);
+        OwnedCf::new(unsafe {
+            IOReportCreateSamples(
+                sub.as_ptr() as *mut c_void,
+                subbed as CFMutableDictRef,
+                std::ptr::null(),
+            )
+        })
+    }
+
+    /// Take a sample and return its change since the previous one, with the
+    /// milliseconds between them.
+    ///
+    /// Returns `None` if the kernel hands back a null sample or delta. The
+    /// previous sample is kept in that case, so the next successful call covers
+    /// the whole gap and no energy or residency goes missing.
+    fn delta(&mut self) -> Option<(Delta, f32)> {
+        let now = Instant::now();
+        let delta = Self::snapshot(&self.sub, self.subbed.as_ref()).and_then(|current| {
+            let delta = OwnedCf::new(unsafe {
+                IOReportCreateSamplesDelta(self.prev.as_ptr(), current.as_ptr(), std::ptr::null())
+            })?;
+            Some((current, delta))
+        });
+        let Some((current, dict)) = delta else {
+            crate::event::emit(crate::event::SamplerEvent::NullDelta);
+            return None;
+        };
+        let interval_ms = now.duration_since(self.prev_time).as_secs_f32() * 1000.0;
+        self.prev = current;
+        self.prev_time = now;
+
+        // Interior pointer into `dict`, which `Delta` keeps alive.
+        let channels = unsafe { CFDictionaryGetValue(dict.as_ptr(), self.k_channels.as_ptr()) };
+        let len = if channels.is_null() {
+            0
+        } else {
+            unsafe { CFArrayGetCount(channels) as usize }
+        };
+        Some((
+            Delta {
+                _dict: dict,
+                channels,
+                len,
+            },
+            interval_ms,
+        ))
+    }
+}
+
+/// The channels of one delta sample.
+struct Delta {
+    /// Owns the memory `channels` points into.
+    _dict: OwnedCf,
+    channels: CFArrayRef,
+    len: usize,
+}
+
+impl Delta {
+    /// Channel `i`, or null if it's out of range.
+    #[inline]
+    fn channel(&self, i: usize) -> CFDictionaryRef {
+        if i >= self.len {
+            return std::ptr::null();
+        }
+        unsafe { CFArrayGetValueAtIndex(self.channels, i as CFIndex) }
+    }
+
+    /// Every non-null channel, in order.
+    fn iter(&self) -> impl Iterator<Item = CFDictionaryRef> + '_ {
+        (0..self.len)
+            .map(|i| self.channel(i))
+            .filter(|ch| !ch.is_null())
+    }
+}
+
+/// Copy every channel in `group` (optionally narrowed to `subgroup`). Both are
+/// NUL-terminated.
+fn copy_channels(group: &[u8], subgroup: Option<&[u8]>) -> Option<OwnedCf> {
+    let group = cfstr_from_cstr(group)?;
+    let subgroup = match subgroup {
+        Some(s) => Some(cfstr_from_cstr(s)?),
+        None => None,
+    };
+    OwnedCf::new(unsafe {
+        IOReportCopyChannelsInGroup(
+            group.as_ptr(),
+            subgroup.as_ref().map_or(std::ptr::null(), OwnedCf::as_ptr),
+            0,
+            0,
+            0,
+        )
+    } as CFTypeRef)
 }
 
 // ── Public enums ─────────────────────────────────────────────────────────────
@@ -287,7 +455,6 @@ impl ChannelGroup {
 }
 
 const CHANNELS_KEY: &[u8] = b"IOReportChannels\0";
-const UNIT_KEY: &[u8] = b"IOReportChannelUnit\0";
 
 // ── EnergyReading ─────────────────────────────────────────────────────────────
 
@@ -427,165 +594,68 @@ impl EnergyAccumulator {
 
 /// IOReport subscription to the `Energy Model` channel group.
 ///
-/// Allocation-free after the first call: CFString keys for
-/// `"IOReportChannels"` / `"IOReportChannelUnit"` are cached in the sampler.
+/// Allocation-free on every call.
 pub struct EnergySampler {
-    sub: *mut c_void,
-    subbed: CFMutableDictRef,
-    prev: CFDictionaryRef,
-    prev_time: Instant,
-    k_channels: OwnedCf,
-    k_unit: OwnedCf,
+    subscription: Subscription,
 }
 
 /// Backward-compatible alias.
 pub type EnergyModel = EnergySampler;
-
-unsafe impl Send for EnergySampler {}
 
 impl EnergySampler {
     /// Subscribe to the IOReport `Energy Model` channel group.
     ///
     /// Returns `None` if the IOReport service is unavailable (e.g., inside a VM).
     pub fn new() -> Option<Self> {
-        unsafe {
-            let group = cfstr_from_cstr(b"Energy Model\0")?;
-            let channels = OwnedCf::new(IOReportCopyChannelsInGroup(
-                group.as_ptr() as CFStringRef,
-                std::ptr::null(),
-                0,
-                0,
-                0,
-            ) as CFTypeRef)?;
-
-            let ch_ptr = channels.as_ptr() as CFDictionaryRef;
-            let ch_copy = OwnedCf::new(CFDictionaryCreateMutableCopy(
-                std::ptr::null(),
-                CFDictionaryGetCount(ch_ptr),
-                ch_ptr,
-            ) as CFTypeRef)?;
-
-            let mut subbed: CFMutableDictRef = std::ptr::null_mut();
-            let sub = IOReportCreateSubscription(
-                std::ptr::null(),
-                ch_copy.as_ptr() as CFMutableDictRef,
-                &mut subbed,
-                0,
-                std::ptr::null(),
-            );
-            if sub.is_null() {
-                return None;
-            }
-
-            let prev = IOReportCreateSamples(sub, subbed, std::ptr::null());
-            if prev.is_null() {
-                CFRelease(sub as CFTypeRef);
-                if !subbed.is_null() {
-                    CFRelease(subbed as CFTypeRef);
-                }
-                return None;
-            }
-
-            let k_channels = cfstr_from_cstr(CHANNELS_KEY)?;
-            let k_unit = cfstr_from_cstr(UNIT_KEY)?;
-
-            Some(EnergySampler {
-                sub,
-                subbed,
-                prev,
-                prev_time: Instant::now(),
-                k_channels,
-                k_unit,
-            })
-        }
+        let channels = copy_channels(b"Energy Model\0", None)?;
+        Some(EnergySampler {
+            subscription: Subscription::new(&channels)?,
+        })
     }
 
     /// Snapshot energy, compute watts since the last call, return reading.
+    ///
+    /// If the kernel returns no sample the reading is all zeros with
+    /// `interval_ms == 0.0`, which [`EnergyAccumulator::add`] ignores; the next
+    /// reading then covers the whole gap.
     pub fn sample(&mut self) -> EnergyReading {
-        unsafe {
-            let now = Instant::now();
-            let current = IOReportCreateSamples(self.sub, self.subbed, std::ptr::null());
-            let interval_ms = now.duration_since(self.prev_time).as_secs_f32() * 1000.0;
-            let delta = IOReportCreateSamplesDelta(self.prev, current, std::ptr::null());
-
-            CFRelease(self.prev as CFTypeRef);
-            self.prev = current;
-            self.prev_time = now;
-
-            let mut reading = EnergyReading {
-                interval_ms,
-                ..Default::default()
-            };
-            if !delta.is_null() {
-                self.parse_delta(delta, interval_ms, &mut reading);
-                CFRelease(delta as CFTypeRef);
-            }
-            reading
-        }
-    }
-
-    /// Parse a delta dictionary into `out`. Zero-allocation.
-    unsafe fn parse_delta(
-        &self,
-        delta: CFDictionaryRef,
-        interval_ms: f32,
-        out: &mut EnergyReading,
-    ) {
+        let mut out = EnergyReading::default();
+        let Some((delta, interval_ms)) = self.subscription.delta() else {
+            return out;
+        };
+        out.interval_ms = interval_ms;
         if interval_ms <= 0.0 {
-            return;
-        }
-        let arr = unsafe { CFDictionaryGetValue(delta, self.k_channels.as_ptr()) } as CFArrayRef;
-        if arr.is_null() {
-            return;
+            return out;
         }
 
-        let count = unsafe { CFArrayGetCount(arr) };
-        let interval_s = interval_ms as f64 / 1000.0;
+        let interval_s = f64::from(interval_ms) / 1000.0;
         let mut name_buf = [0u8; 64];
-        let mut unit_buf = [0u8; 8];
-
-        for i in 0..count {
-            let ch = unsafe { CFArrayGetValueAtIndex(arr, i) } as CFDictionaryRef;
-            if ch.is_null() {
-                continue;
-            }
-
-            let name_bytes = cf_to_buf(unsafe { IOReportChannelGetChannelName(ch) }, &mut name_buf);
-
+        // The GPU is listed twice, in mJ and in nJ. Prefer the latter, which is
+        // the one present on every chip.
+        let mut gpu_energy = None;
+        for ch in delta.iter() {
+            let name = cf_to_buf(unsafe { IOReportChannelGetChannelName(ch) }, &mut name_buf);
+            let watts = match name {
+                b"ECPU" => &mut out.ecpu,
+                b"PCPU" => &mut out.pcpu,
+                b"GPU" => &mut out.gpu,
+                b"GPU Energy" => gpu_energy.insert(0.0),
+                b"ANE" => &mut out.ane,
+                b"DRAM" => &mut out.dram,
+                b"AMCC" => &mut out.amcc,
+                b"DCS" => &mut out.dcs,
+                b"ISP" => &mut out.isp,
+                b"AVE" => &mut out.ave,
+                b"DISP" => &mut out.disp,
+                _ => continue,
+            };
             let raw = unsafe { IOReportSimpleGetIntegerValue(ch, std::ptr::null_mut()) };
-            let unit_ref = unsafe { CFDictionaryGetValue(ch, self.k_unit.as_ptr()) } as CFStringRef;
-            let unit_bytes = cf_to_buf(unit_ref, &mut unit_buf);
-            let unit = EnergyUnit::from_bytes(unit_bytes);
-            let watts = (unit.to_joules(raw) / interval_s) as f32;
-
-            match name_bytes {
-                b"ECPU" => out.ecpu += watts,
-                b"PCPU" => out.pcpu += watts,
-                b"GPU" => out.gpu += watts,
-                b"ANE" => out.ane += watts,
-                b"DRAM" => out.dram += watts,
-                b"AMCC" => out.amcc += watts,
-                b"DCS" => out.dcs += watts,
-                b"ISP" => out.isp += watts,
-                b"AVE" => out.ave += watts,
-                b"DISP" => out.disp += watts,
-                _ => {}
-            }
+            *watts += (channel_unit(ch).to_joules(raw) / interval_s) as f32;
         }
-    }
-}
-
-impl Drop for EnergySampler {
-    fn drop(&mut self) {
-        unsafe {
-            CFRelease(self.prev as CFTypeRef);
-            if !self.subbed.is_null() {
-                CFRelease(self.subbed as CFTypeRef);
-            }
-            if !self.sub.is_null() {
-                CFRelease(self.sub as CFTypeRef);
-            }
+        if let Some(watts) = gpu_energy {
+            out.gpu = watts;
         }
+        out
     }
 }
 
@@ -607,54 +677,27 @@ impl EnergySampler {
     /// Intended for hardware discovery. Allocates — not for hot-path use.
     #[doc(hidden)]
     pub fn raw_channels(&mut self) -> Vec<RawChannel> {
-        unsafe {
-            let now = Instant::now();
-            let current = IOReportCreateSamples(self.sub, self.subbed, std::ptr::null());
-            let elapsed = now.duration_since(self.prev_time).as_secs_f32() * 1000.0;
-            let delta = IOReportCreateSamplesDelta(self.prev, current, std::ptr::null());
-            CFRelease(self.prev as CFTypeRef);
-            self.prev = current;
-            self.prev_time = now;
-
-            if delta.is_null() {
-                return Vec::new();
-            }
-            let delta = match OwnedCf::new(delta as CFTypeRef) {
-                Some(d) => d,
-                None => return Vec::new(),
-            };
-
-            let arr =
-                CFDictionaryGetValue(delta.as_ptr() as CFDictionaryRef, self.k_channels.as_ptr())
-                    as CFArrayRef;
-            if arr.is_null() {
-                return Vec::new();
-            }
-
-            let count = CFArrayGetCount(arr);
-            let mut out = Vec::with_capacity(count as usize);
-            for i in 0..count {
-                let ch = CFArrayGetValueAtIndex(arr, i) as CFDictionaryRef;
-                if ch.is_null() {
-                    continue;
-                }
-                let name = cfstr_to_string(IOReportChannelGetChannelName(ch));
+        let Some((delta, interval_ms)) = self.subscription.delta() else {
+            return Vec::new();
+        };
+        let interval_s = f64::from(interval_ms) / 1000.0;
+        delta
+            .iter()
+            .map(|ch| {
                 let mut fmt = 0i32;
-                let raw = IOReportSimpleGetIntegerValue(ch, &mut fmt);
-                let watts = if elapsed > 0.0 {
-                    raw as f64 / elapsed as f64
-                } else {
-                    0.0
-                };
-                out.push(RawChannel {
-                    name,
+                let raw = unsafe { IOReportSimpleGetIntegerValue(ch, &mut fmt) };
+                RawChannel {
+                    name: cfstr_to_string(unsafe { IOReportChannelGetChannelName(ch) }),
                     fmt,
                     raw,
-                    watts,
-                });
-            }
-            out
-        }
+                    watts: if interval_s > 0.0 {
+                        channel_unit(ch).to_joules(raw) / interval_s
+                    } else {
+                        0.0
+                    },
+                }
+            })
+            .collect()
     }
 }
 
@@ -726,6 +769,9 @@ pub struct ChannelSample {
 /// loop {
 ///     std::thread::sleep(std::time::Duration::from_millis(1000));
 ///     let interval_ms = ior.sample();
+///     if interval_ms <= 0.0 {
+///         continue; // no sample this time; the next one covers the gap
+///     }
 ///     for ch in ior.channels() {
 ///         if ch.group == power_monitor::ChannelGroup::EnergyModel {
 ///             if let power_monitor::ChannelKind::Energy(raw) = ch.kind {
@@ -737,137 +783,53 @@ pub struct ChannelSample {
 /// }
 /// ```
 pub struct MultiGroupSampler {
-    sub: *mut c_void,
-    subbed: CFMutableDictRef,
-    prev: CFDictionaryRef,
-    prev_time: Instant,
-    k_channels: OwnedCf,
-    k_unit: OwnedCf,
+    subscription: Subscription,
     /// Reusable channel buffer — populated on first sample, updated in place
     /// on subsequent samples.
     scratch: Vec<ChannelSample>,
 }
-
-unsafe impl Send for MultiGroupSampler {}
 
 impl MultiGroupSampler {
     /// Subscribe to `Energy Model`, `CPU Stats`, and `GPU Stats` channel groups.
     ///
     /// Returns `None` if the IOReport service is unavailable.
     pub fn new() -> Option<Self> {
-        unsafe {
-            // Energy Model — power channels (format=0 simple).
-            let g1 = cfstr_from_cstr(b"Energy Model\0")?;
-            let merged = OwnedCf::new(IOReportCopyChannelsInGroup(
-                g1.as_ptr() as CFStringRef,
-                std::ptr::null(),
-                0,
-                0,
-                0,
-            ) as CFTypeRef)?;
-
-            // CPU Stats — "CPU Core Performance States" subgroup only.
-            let g2 = cfstr_from_cstr(b"CPU Stats\0")?;
-            let sg2 = cfstr_from_cstr(b"CPU Core Performance States\0")?;
-            if let Some(cpu_ch) = OwnedCf::new(IOReportCopyChannelsInGroup(
-                g2.as_ptr() as CFStringRef,
-                sg2.as_ptr() as CFStringRef,
-                0,
-                0,
-                0,
-            ) as CFTypeRef)
-            {
-                IOReportMergeChannels(
-                    merged.as_ptr() as CFMutableDictRef,
-                    cpu_ch.as_ptr() as CFMutableDictRef,
-                    std::ptr::null(),
-                );
-            }
-
-            // GPU Stats — GPU P-state residency (format=2 state).
-            let g3 = cfstr_from_cstr(b"GPU Stats\0")?;
-            let sg3 = cfstr_from_cstr(b"GPU Performance States\0")?;
-            if let Some(gpu_ch) = OwnedCf::new(IOReportCopyChannelsInGroup(
-                g3.as_ptr() as CFStringRef,
-                sg3.as_ptr() as CFStringRef,
-                0,
-                0,
-                0,
-            ) as CFTypeRef)
-            {
-                IOReportMergeChannels(
-                    merged.as_ptr() as CFMutableDictRef,
-                    gpu_ch.as_ptr() as CFMutableDictRef,
-                    std::ptr::null(),
-                );
-            }
-
-            // IOReportCreateSubscription requires a mutable copy of the merged dict.
-            let mg_ptr = merged.as_ptr() as CFDictionaryRef;
-            let mg_copy = OwnedCf::new(CFDictionaryCreateMutableCopy(
-                std::ptr::null(),
-                CFDictionaryGetCount(mg_ptr),
-                mg_ptr,
-            ) as CFTypeRef)?;
-
-            let mut subbed: CFMutableDictRef = std::ptr::null_mut();
-            let sub = IOReportCreateSubscription(
-                std::ptr::null(),
-                mg_copy.as_ptr() as CFMutableDictRef,
-                &mut subbed,
-                0,
-                std::ptr::null(),
-            );
-            if sub.is_null() {
-                return None;
-            }
-
-            let prev = IOReportCreateSamples(sub, subbed, std::ptr::null());
-            if prev.is_null() {
-                CFRelease(sub as CFTypeRef);
-                if !subbed.is_null() {
-                    CFRelease(subbed as CFTypeRef);
+        // Energy Model — power channels (format=0 simple).
+        let merged = copy_channels(b"Energy Model\0", None)?;
+        // CPU and GPU Stats — P-state residency (format=2 state). Optional:
+        // without them power still works, only utilisation is missing.
+        for (group, subgroup) in [
+            (&b"CPU Stats\0"[..], &b"CPU Core Performance States\0"[..]),
+            (b"GPU Stats\0", b"GPU Performance States\0"),
+        ] {
+            if let Some(channels) = copy_channels(group, Some(subgroup)) {
+                unsafe {
+                    IOReportMergeChannels(
+                        merged.as_ptr() as CFMutableDictRef,
+                        channels.as_ptr() as CFMutableDictRef,
+                        std::ptr::null(),
+                    );
                 }
-                return None;
             }
-
-            let k_channels = cfstr_from_cstr(CHANNELS_KEY)?;
-            let k_unit = cfstr_from_cstr(UNIT_KEY)?;
-
-            Some(MultiGroupSampler {
-                sub,
-                subbed,
-                prev,
-                prev_time: Instant::now(),
-                k_channels,
-                k_unit,
-                scratch: Vec::new(),
-            })
         }
+        Some(MultiGroupSampler {
+            subscription: Subscription::new(&merged)?,
+            scratch: Vec::new(),
+        })
     }
 
     /// Take a new snapshot, update the internal scratch buffer, and return
     /// the elapsed interval in milliseconds since the previous call.
     ///
-    /// Use [`MultiGroupSampler::channels`] to read the updated samples.
+    /// Returns `0.0` if the kernel gave no sample. [`MultiGroupSampler::channels`]
+    /// then still holds the *previous* values, which must not be counted again;
+    /// the next successful call covers the whole gap.
     pub fn sample(&mut self) -> f32 {
-        unsafe {
-            let now = Instant::now();
-            let current = IOReportCreateSamples(self.sub, self.subbed, std::ptr::null());
-            let interval_ms = now.duration_since(self.prev_time).as_secs_f32() * 1000.0;
-            let delta = IOReportCreateSamplesDelta(self.prev, current, std::ptr::null());
-            CFRelease(self.prev as CFTypeRef);
-            self.prev = current;
-            self.prev_time = now;
-
-            if delta.is_null() {
-                crate::event::emit(crate::event::SamplerEvent::NullDelta);
-            } else {
-                self.refresh_scratch(delta);
-                CFRelease(delta as CFTypeRef);
-            }
-            interval_ms
-        }
+        let Some((delta, interval_ms)) = self.subscription.delta() else {
+            return 0.0;
+        };
+        self.refresh_scratch(&delta);
+        interval_ms
     }
 
     /// Samples collected by the most recent [`MultiGroupSampler::sample`] call.
@@ -885,56 +847,39 @@ impl MultiGroupSampler {
     /// A full rebuild is triggered when the channel count changes **or** when
     /// any state-format channel's P-state count drifts (e.g. a cluster gains a
     /// new P-state at runtime). Either case emits `SchemaChanged`.
-    unsafe fn refresh_scratch(&mut self, delta: CFDictionaryRef) {
-        let arr = unsafe { CFDictionaryGetValue(delta, self.k_channels.as_ptr()) } as CFArrayRef;
-        if arr.is_null() {
-            return;
-        }
-        let count = unsafe { CFArrayGetCount(arr) } as usize;
-
+    fn refresh_scratch(&mut self, delta: &Delta) {
         // Detect schema change: channel count mismatch, or per-channel state
         // count drift (a cluster added/removed a P-state since the last sample).
-        let mut needs_rebuild = self.scratch.len() != count;
-        if !needs_rebuild {
-            for (i, slot) in self.scratch.iter().enumerate() {
+        let same_schema = self.scratch.len() == delta.len
+            && self.scratch.iter().enumerate().all(|(i, slot)| {
                 let ChannelKind::States(states) = &slot.kind else {
-                    continue;
+                    return true;
                 };
-                let ch = unsafe { CFArrayGetValueAtIndex(arr, i as CFIndex) } as CFDictionaryRef;
-                if ch.is_null() {
-                    continue;
-                }
-                let n = unsafe { IOReportStateGetCount(ch) } as usize;
-                if n != states.len() {
-                    needs_rebuild = true;
-                    break;
-                }
-            }
-        }
+                let ch = delta.channel(i);
+                ch.is_null() || unsafe { IOReportStateGetCount(ch) } as usize == states.len()
+            });
 
-        if needs_rebuild {
+        if !same_schema {
             let previous = self.scratch.len();
             self.scratch.clear();
-            self.scratch.reserve(count);
-            for i in 0..count {
-                let ch = unsafe { CFArrayGetValueAtIndex(arr, i as CFIndex) } as CFDictionaryRef;
+            self.scratch.extend((0..delta.len).map(|i| {
+                let ch = delta.channel(i);
                 if ch.is_null() {
-                    self.scratch.push(ChannelSample::default());
-                    continue;
+                    ChannelSample::default()
+                } else {
+                    build_sample(ch)
                 }
-                self.scratch
-                    .push(unsafe { build_sample(ch, self.k_unit.as_ptr()) });
-            }
+            }));
             crate::event::emit(crate::event::SamplerEvent::SchemaChanged {
                 previous,
-                current: count,
+                current: delta.len,
             });
             return;
         }
 
         // Fast path — same schema, just refresh numeric values.
         for (i, slot) in self.scratch.iter_mut().enumerate() {
-            let ch = unsafe { CFArrayGetValueAtIndex(arr, i as CFIndex) } as CFDictionaryRef;
+            let ch = delta.channel(i);
             if ch.is_null() {
                 continue;
             }
@@ -954,61 +899,32 @@ impl MultiGroupSampler {
 
 /// Build a fresh [`ChannelSample`] from a channel dict. Called during schema
 /// init; subsequent samples mutate the returned slot in place.
-unsafe fn build_sample(ch: CFDictionaryRef, k_unit: CFTypeRef) -> ChannelSample {
-    let mut name_buf = [0u8; 128];
-    let mut unit_buf = [0u8; 8];
-
+fn build_sample(ch: CFDictionaryRef) -> ChannelSample {
+    let mut group_buf = [0u8; 128];
     let group = ChannelGroup::from_bytes(cf_to_buf(
         unsafe { IOReportChannelGetGroup(ch) },
-        &mut name_buf,
+        &mut group_buf,
     ));
-    let channel = {
-        let bytes = cf_to_buf(unsafe { IOReportChannelGetChannelName(ch) }, &mut name_buf);
-        std::str::from_utf8(bytes).unwrap_or("").to_owned()
-    };
+    let channel = cfstr_to_string(unsafe { IOReportChannelGetChannelName(ch) });
 
     let n_states = unsafe { IOReportStateGetCount(ch) };
-    if n_states > 0 {
-        let mut states = Vec::with_capacity(n_states as usize);
-        for j in 0..n_states {
-            let name_bytes = cf_to_buf(
-                unsafe { IOReportStateGetNameForIndex(ch, j) },
-                &mut name_buf,
-            );
-            let name = std::str::from_utf8(name_bytes).unwrap_or("").to_owned();
-            let ticks = unsafe { IOReportStateGetResidency(ch, j) };
-            states.push(StateResidency { name, ticks });
-        }
-        ChannelSample {
-            group,
-            channel,
-            unit: EnergyUnit::MilliJoule,
-            kind: ChannelKind::States(states),
-        }
+    let (unit, kind) = if n_states > 0 {
+        let states = (0..n_states)
+            .map(|j| StateResidency {
+                name: cfstr_to_string(unsafe { IOReportStateGetNameForIndex(ch, j) }),
+                ticks: unsafe { IOReportStateGetResidency(ch, j) },
+            })
+            .collect();
+        (EnergyUnit::default(), ChannelKind::States(states))
     } else {
         let raw = unsafe { IOReportSimpleGetIntegerValue(ch, std::ptr::null_mut()) };
-        let unit_ref = unsafe { CFDictionaryGetValue(ch, k_unit) } as CFStringRef;
-        let unit = EnergyUnit::from_bytes(cf_to_buf(unit_ref, &mut unit_buf));
-        ChannelSample {
-            group,
-            channel,
-            unit,
-            kind: ChannelKind::Energy(raw),
-        }
-    }
-}
-
-impl Drop for MultiGroupSampler {
-    fn drop(&mut self) {
-        unsafe {
-            CFRelease(self.prev as CFTypeRef);
-            if !self.subbed.is_null() {
-                CFRelease(self.subbed as CFTypeRef);
-            }
-            if !self.sub.is_null() {
-                CFRelease(self.sub as CFTypeRef);
-            }
-        }
+        (channel_unit(ch), ChannelKind::Energy(raw))
+    };
+    ChannelSample {
+        group,
+        channel,
+        unit,
+        kind,
     }
 }
 
@@ -1048,6 +964,33 @@ mod tests {
             ChannelGroup::GpuStats
         );
         assert_eq!(ChannelGroup::from_bytes(b"Unknown"), ChannelGroup::Other);
+    }
+
+    /// The unit must come from each channel's own label. `GPU` (mJ) and
+    /// `GPU Energy` (nJ) measure the same thing, so reading the latter as mJ
+    /// shows up as a million-fold disagreement. Needs real hardware; skipped
+    /// where IOReport or either channel is missing.
+    #[test]
+    fn channels_in_different_units_agree() {
+        let Some(mut sampler) = MultiGroupSampler::new() else {
+            return;
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        sampler.sample();
+        let joules = |name: &str| {
+            sampler.channels().iter().find_map(|c| match c.kind {
+                ChannelKind::Energy(raw) if c.channel == name => Some(c.unit.to_joules(raw)),
+                _ => None,
+            })
+        };
+        let (Some(coarse), Some(fine)) = (joules("GPU"), joules("GPU Energy")) else {
+            return;
+        };
+        // `GPU` is whole millijoules and the two counters tick separately.
+        assert!(
+            (coarse - fine).abs() < 0.010 + 0.1 * fine,
+            "GPU = {coarse} J but GPU Energy = {fine} J"
+        );
     }
 
     // ── EnergyAccumulator ─────────────────────────────────────────────────────

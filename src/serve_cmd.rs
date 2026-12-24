@@ -59,11 +59,7 @@ fn do_install(bind: &str, port: u16, interval_ms: u64, auth: crate::args::AuthAr
     let exe_str = exe.to_string_lossy().into_owned();
 
     let mut args_xml = String::new();
-    let mut push = |s: &str| {
-        args_xml.push_str("\t\t<string>");
-        args_xml.push_str(s);
-        args_xml.push_str("</string>\n");
-    };
+    let mut push = |s: &str| crate::args::push_plist_string(&mut args_xml, s);
     push(&exe_str);
     push("serve");
     push("--bind");
@@ -293,9 +289,12 @@ pub fn run(args: &[String]) {
     });
 
     let info = AgentInfo::from_sampler(&sampler, interval_ms);
+    // Take a short real sample before listening, so the first requests don't
+    // report an all-zero machine to whatever is scraping us.
+    let first = sampler.get_metrics(interval_ms.min(200));
     // Lock-free SPMC: single sampling thread publishes via SeqLock; HTTP
     // handlers snapshot without ever blocking the sampler.
-    let shared: Arc<SeqLock<Metrics>> = Arc::new(SeqLock::new(Metrics::default()));
+    let shared: Arc<SeqLock<Metrics>> = Arc::new(SeqLock::new(first));
 
     {
         let shared = Arc::clone(&shared);

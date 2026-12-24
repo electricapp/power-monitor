@@ -102,8 +102,9 @@ Install/remove a launchd user agent that runs the server at login.
 Comma-separated agent targets (host[:port]).
 .TP
 .B \-\-tailnet
-Auto-discover online peers via
-.BR "tailscale status" .
+Discover online peers via
+.B tailscale status
+every time the collector starts, including when installed.
 Mutually exclusive with
 .BR \-\-host .
 .TP
@@ -114,8 +115,9 @@ Dashboard HTTP listen port (default 8080).
 Per-agent poll interval in milliseconds (default 1000).
 .TP
 .BI \-\-auth " TOKEN" ", " \-\-auth\-file " PATH"
-Bearer token forwarded to every agent and enforced on the dashboard. See the
-serve options for the security note.
+Bearer token forwarded to every agent and enforced on the dashboard. A browser
+prompts for it: any user name, with the token as the password. See the serve
+options for the security note.
 .SH ENVIRONMENT
 .TP
 .B NO_COLOR

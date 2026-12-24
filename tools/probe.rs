@@ -130,7 +130,7 @@ fn main() {
     println!("All Energy Model channels (500 ms sample):");
     println!(
         "  {:<32} {:>4}  {:>14}  {:>9}",
-        "Channel", "Fmt", "RawDelta (mJ)", "W"
+        "Channel", "Fmt", "RawDelta", "W"
     );
     println!("  {}", "-".repeat(65));
     if let Some(mut em) = EnergySampler::new() {

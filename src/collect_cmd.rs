@@ -26,15 +26,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::http::{
-    MAX_INFLIGHT, constant_time_eq, extract_bearer, extract_path, http_response, read_request_head,
-    try_acquire,
+    MAX_INFLIGHT, dashboard_authorized, dashboard_unauthorized, extract_path, http_response,
+    read_request_head, try_acquire,
 };
 use power_monitor::Metrics;
 use power_monitor::serialize::write_prom_label;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
-/// Sparkline width — matches `BAR_W` in `src/main.rs` so the dashboard's
+/// Sparkline width — matches `BAR_W` in `src/dashboard/rows.rs` so the dashboard's
 /// history view can swap the bar for a sparkline without perturbing the
 /// surrounding layout (TUI parity preserved).
 const SPARK_WIDTH: usize = 24;
@@ -46,8 +46,8 @@ const HISTORY_LEN: usize = SPARK_WIDTH;
 /// Unicode block characters used to rasterize sparklines (low → high).
 const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-/// Per-metric sparkline scaling caps — match the TUI `power_row` gauges in
-/// `src/main.rs`. Values above the cap saturate to the top bucket.
+/// Per-metric sparkline scaling caps — match the TUI power gauges in
+/// `src/dashboard/mod.rs`. Values above the cap saturate to the top bucket.
 const SPARK_SYS_MAX: f32 = 40.0;
 const SPARK_CPU_MAX: f32 = 20.0;
 const SPARK_GPU_MAX: f32 = 16.0;
@@ -59,65 +59,80 @@ const SPARK_DRAM_MAX: f32 = 5.0;
 /// Visit each `"key":value` pair in a flat JSON object exactly once.
 ///
 /// `value` is the raw slice — quoted string contents (without the surrounding
-/// quotes) for string fields, the literal `"null"` for null, or the digit
-/// sequence for numbers. No escape decoding; agent payloads are ASCII.
-fn walk_flat_object<'a>(json: &'a str, mut visit: impl FnMut(&'a str, &'a str)) {
-    let bytes = json.as_bytes();
-    let mut i = 0;
-    let n = bytes.len();
-    while i < n {
-        // Find next `"key"`
-        while i < n && bytes[i] != b'"' {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let key_start = i + 1;
-        i += 1;
-        while i < n && bytes[i] != b'"' {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let key_end = i;
-        i += 1;
-        // Expect `:` (after optional whitespace).
-        while i < n && (bytes[i] == b' ' || bytes[i] == b'\t') {
-            i += 1;
-        }
-        if i >= n || bytes[i] != b':' {
-            continue;
-        }
-        i += 1;
-        while i < n && (bytes[i] == b' ' || bytes[i] == b'\t') {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let key = &json[key_start..key_end];
-        let value: &str = if bytes[i] == b'"' {
-            let s = i + 1;
-            i += 1;
-            while i < n && bytes[i] != b'"' {
-                i += 1;
-            }
-            let e = i;
-            if i < n {
-                i += 1;
-            }
-            &json[s..e]
+/// quotes, escapes left as they are) for string fields, or the literal token
+/// for numbers, booleans and null.
+///
+/// Returns `None` unless `json` is one well-formed object on a single line with
+/// no nesting. That strictness matters: the payload is pasted verbatim into the
+/// fleet snapshot, where one malformed body would make the whole document
+/// unparseable and blank every host's tile, and a newline would end the SSE
+/// event early.
+fn walk_flat_object<'a>(json: &'a str, mut visit: impl FnMut(&'a str, &'a str)) -> Option<()> {
+    let skip = |s: &'a str| s.trim_start_matches([' ', '\t']);
+    let mut rest = skip(json.strip_prefix('{')?);
+    if rest == "}" {
+        return Some(());
+    }
+    loop {
+        let (key, tail) = take_json_string(rest)?;
+        let tail = skip(skip(tail).strip_prefix(':')?);
+        let (value, tail) = if tail.starts_with('"') {
+            take_json_string(tail)?
         } else {
-            let s = i;
-            while i < n && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n' | b']') {
-                i += 1;
+            let end = tail.find([',', '}', ' ', '\t'])?;
+            let (token, tail) = tail.split_at(end);
+            if !matches!(token, "true" | "false" | "null") && !is_json_number(token) {
+                return None;
             }
-            &json[s..i]
+            (token, tail)
         };
         visit(key, value);
+        let tail = skip(tail);
+        if tail == "}" {
+            return Some(());
+        }
+        rest = skip(tail.strip_prefix(',')?);
     }
+}
+
+/// Split a leading JSON string off `s`: its contents, and what follows it.
+fn take_json_string(s: &str) -> Option<(&str, &str)> {
+    let s = s.strip_prefix('"')?;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    loop {
+        match *bytes.get(i)? {
+            b'"' => return Some((&s[..i], &s[i + 1..])),
+            b'\\' => match *bytes.get(i + 1)? {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 2,
+                b'u' if bytes.get(i + 2..i + 6)?.iter().all(u8::is_ascii_hexdigit) => i += 6,
+                _ => return None,
+            },
+            0..0x20 => return None,
+            _ => i += 1,
+        }
+    }
+}
+
+/// Whether `s` is a number by JSON's grammar, which is narrower than Rust's
+/// (`inf`, `NaN`, `+1`, `.5` and `01` are all out).
+fn is_json_number(s: &str) -> bool {
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let (mantissa, exponent) = match s.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e.strip_prefix(['+', '-']).unwrap_or(e))),
+        None => (s, None),
+    };
+    let (int, frac) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (mantissa, None),
+    };
+    digits(int)
+        && (int == "0" || !int.starts_with('0'))
+        && frac.is_none_or(digits)
+        && exponent.is_none_or(digits)
 }
 
 // ── ParsedSample ──────────────────────────────────────────────────────────────
@@ -149,7 +164,9 @@ struct ParsedSample {
     swap_total_bytes: u64,
 }
 
-fn parse_sample(json: &str) -> ParsedSample {
+/// Parse an agent's `/json` body, or `None` if it isn't a well-formed flat JSON
+/// object.
+fn parse_sample(json: &str) -> Option<ParsedSample> {
     let mut s = ParsedSample {
         cpu_temp_c: f32::NAN,
         gpu_temp_c: f32::NAN,
@@ -178,8 +195,8 @@ fn parse_sample(json: &str) -> ParsedSample {
         "swap_used_bytes" => s.swap_used_bytes = value.parse().unwrap_or(0),
         "swap_total_bytes" => s.swap_total_bytes = value.parse().unwrap_or(0),
         _ => {}
-    });
-    s
+    })?;
+    Some(s)
 }
 
 // ── History ring buffer ───────────────────────────────────────────────────────
@@ -352,24 +369,37 @@ pub(crate) fn parse_hosts(list: &str, default_port: u16) -> Vec<String> {
 
 // ── Tailnet discovery ────────────────────────────────────────────────────────
 
+/// Where the `tailscale` command may be. An installed collector needs the full
+/// paths: launchd's `PATH` has only the system directories.
+const TAILSCALE_COMMANDS: [&str; 4] = [
+    "tailscale",
+    "/usr/local/bin/tailscale",
+    "/opt/homebrew/bin/tailscale",
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+];
+
 /// Shell out to `tailscale status` and return the online peer hostnames.
 ///
 /// Uses the plain tabular output so we don't need a JSON parser. Skips any
 /// line marked `offline` and any line whose first column isn't a Tailscale
 /// CGNAT IP (100.64.0.0/10) or ULA (fd7a:115c:a1e0::/48).
 fn discover_tailnet() -> Result<Vec<String>, String> {
-    let output = Command::new("tailscale")
-        .arg("status")
-        .output()
-        .map_err(|e| {
-            format!("failed to exec 'tailscale status': {e}. Is Tailscale installed and in PATH?")
-        })?;
+    let output = TAILSCALE_COMMANDS
+        .iter()
+        .map(|command| Command::new(command).arg("status").output())
+        .find(|result| !matches!(result, Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        .ok_or("the tailscale command was not found. Is Tailscale installed?")?
+        .map_err(|e| format!("failed to run 'tailscale status': {e}"))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        // "Tailscale is stopped." and the like go to stdout.
+        let reason = [&output.stderr, &output.stdout]
+            .map(|text| String::from_utf8_lossy(text).trim().to_string())
+            .into_iter()
+            .find(|text| !text.is_empty())
+            .unwrap_or_default();
         return Err(format!(
-            "tailscale status exited with {}: {}",
-            output.status,
-            stderr.trim()
+            "tailscale status exited with {}: {reason}",
+            output.status
         ));
     }
     let stdout = std::str::from_utf8(&output.stdout)
@@ -406,22 +436,61 @@ fn parse_tailnet_status(stdout: &str) -> Vec<String> {
 
 // ── Polling ──────────────────────────────────────────────────────────────────
 
-fn resolve_target(target: &str) -> Result<SocketAddr, String> {
-    target
+/// Largest agent response accepted. Real payloads are under 1 KiB.
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+
+/// Connect to `target`, trying the last address that worked and then every
+/// address the name resolves to. Trying them all matters: a dual-stack name
+/// usually lists IPv6 first, while an agent on `0.0.0.0` only answers on IPv4.
+fn connect(
+    target: &str,
+    last_good: &mut Option<SocketAddr>,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    if let Some(addr) = last_good
+        && let Ok(stream) = TcpStream::connect_timeout(addr, timeout)
+    {
+        return Ok(stream);
+    }
+    *last_good = None;
+    let addrs = target
         .to_socket_addrs()
-        .map_err(|e| format!("resolve {target}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("resolve {target}: no addresses"))
+        .map_err(|e| format!("resolve {target}: {e}"))?;
+    let mut error = format!("resolve {target}: no addresses");
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => {
+                *last_good = Some(addr);
+                return Ok(stream);
+            }
+            Err(e) => error = format!("connect {target}: {e}"),
+        }
+    }
+    Err(error)
+}
+
+/// Fetch and validate one sample from an agent: the raw body and its parsed
+/// form.
+fn poll_agent(
+    target: &str,
+    last_good: &mut Option<SocketAddr>,
+    auth: Option<&str>,
+    timeout: Duration,
+) -> Result<(String, ParsedSample), String> {
+    let stream = connect(target, last_good, timeout)?;
+    let body = fetch_json(target, stream, auth, timeout)?;
+    match parse_sample(&body) {
+        Some(p) if !p.chip.is_empty() && !p.hostname.is_empty() => Ok((body, p)),
+        _ => Err(format!("{target}: not a power-monitor agent")),
+    }
 }
 
 fn fetch_json(
     target: &str,
-    addr: SocketAddr,
+    mut stream: TcpStream,
     auth: Option<&str>,
     timeout: Duration,
 ) -> Result<String, String> {
-    let mut stream =
-        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect {target}: {e}"))?;
     stream
         .set_read_timeout(Some(timeout))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
@@ -446,8 +515,12 @@ fn fetch_json(
 
     let mut raw = Vec::with_capacity(4096);
     stream
+        .take(MAX_RESPONSE_BYTES + 1)
         .read_to_end(&mut raw)
         .map_err(|e| format!("read {target}: {e}"))?;
+    if raw.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err(format!("{target}: response too large"));
+    }
 
     let text = std::str::from_utf8(&raw).map_err(|e| format!("utf8 {target}: {e}"))?;
     let (head, body) = text
@@ -459,7 +532,7 @@ fn fetch_json(
         return Err(format!("{target}: {status_line}"));
     }
 
-    Ok(body.to_string())
+    Ok(body.trim().to_string())
 }
 
 fn spawn_pollers(fleet: Fleet, interval: Duration, auth: Option<String>) {
@@ -474,23 +547,13 @@ fn spawn_pollers(fleet: Fleet, interval: Duration, auth: Option<String>) {
                 Err(_) => return,
             };
             let timeout = interval.saturating_mul(2);
-            // Cache the resolved address; re-resolve only on failure.
-            let mut addr_cache: Option<SocketAddr> = None;
+            // Reuse the address that worked; re-resolve on any failure.
+            let mut last_good: Option<SocketAddr> = None;
             loop {
-                let result = match addr_cache {
-                    Some(addr) => fetch_json(&target, addr, auth.as_deref(), timeout),
-                    None => match resolve_target(&target) {
-                        Ok(addr) => {
-                            addr_cache = Some(addr);
-                            fetch_json(&target, addr, auth.as_deref(), timeout)
-                        }
-                        Err(e) => Err(e),
-                    },
-                };
+                let result = poll_agent(&target, &mut last_good, auth.as_deref(), timeout);
                 if let Ok(mut h) = fleet[idx].lock() {
                     match result {
-                        Ok(body) => {
-                            let parsed = parse_sample(&body);
+                        Ok((body, parsed)) => {
                             h.history.push(&parsed);
                             h.parsed = Some(parsed);
                             h.last_json = body;
@@ -498,7 +561,7 @@ fn spawn_pollers(fleet: Fleet, interval: Duration, auth: Option<String>) {
                             h.last_err = None;
                         }
                         Err(e) => {
-                            addr_cache = None;
+                            last_good = None;
                             h.last_err = Some(e);
                         }
                     }
@@ -577,7 +640,7 @@ fn write_host_block(out: &mut String, h: &HostState) {
     }
     out.push_str(",\"metrics\":");
     if ok {
-        out.push_str(h.last_json.trim());
+        out.push_str(&h.last_json);
     } else {
         out.push_str("null");
     }
@@ -624,6 +687,10 @@ fn write_escape_json(out: &mut String, s: &str) {
 
 // ── Prometheus aggregation ───────────────────────────────────────────────────
 
+/// Missed polls before a host is reported down. The dashboard page uses the
+/// same number to mark a tile offline.
+const OFFLINE_AFTER_POLLS: u32 = 10;
+
 /// Inflate a flat [`ParsedSample`] back into a [`Metrics`] so the shared
 /// [`power_monitor::serialize::PROM_GAUGES`] catalog can read it. `Metrics` is
 /// `#[non_exhaustive]`, so it's built field-by-field from `Default` rather than
@@ -659,8 +726,13 @@ fn parsed_to_metrics(p: &ParsedSample) -> Metrics {
 /// agent individually — each host gets `chip="..."` and `host="..."` labels
 /// on every gauge. A `power_monitor_host_up` gauge is emitted for every
 /// configured target (ok or not) so Prometheus alerts can catch dead agents.
-fn fleet_to_prometheus(fleet: &[Mutex<HostState>]) -> String {
+///
+/// A host counts as down after [`OFFLINE_AFTER_POLLS`] intervals without an
+/// answer, and only `host_up` is exported for it from then on — repeating its
+/// last readings would make a dead machine look like a steady one.
+fn fleet_to_prometheus(fleet: &[Mutex<HostState>], poll_interval: Duration) -> String {
     let mut out = String::with_capacity(16_384);
+    let offline_after = poll_interval.saturating_mul(OFFLINE_AFTER_POLLS);
 
     /// Liveness fact pulled out of `HostState` while the slot lock is held —
     /// `Instant` doesn't survive across the lock release for re-evaluation.
@@ -682,7 +754,7 @@ fn fleet_to_prometheus(fleet: &[Mutex<HostState>]) -> String {
             Some(Live {
                 target: h.target.clone(),
                 label: h.label.clone(),
-                up: matches!(h.last_ok_at, Some(t) if t.elapsed().as_secs() < 10),
+                up: h.last_ok_at.is_some_and(|t| t.elapsed() < offline_after),
                 parsed: h.parsed.clone(),
             })
         })
@@ -690,16 +762,13 @@ fn fleet_to_prometheus(fleet: &[Mutex<HostState>]) -> String {
 
     // Render each labelled host's metrics once (ParsedSample → Metrics) so the
     // shared PROM_GAUGES catalog drives both the single-host (`serve`) and fleet
-    // exporters from one source of truth. Hosts whose first poll hasn't yet
-    // populated chip/host labels are skipped (the label race the old per-gauge
-    // guard handled).
+    // exporters from one source of truth. `poll_agent` guarantees chip and
+    // hostname are set.
     let rendered: Vec<(&str, &str, Metrics)> = snapshot
         .iter()
+        .filter(|l| l.up)
         .filter_map(|l| {
             let p = l.parsed.as_ref()?;
-            if p.chip.is_empty() || p.hostname.is_empty() {
-                return None;
-            }
             Some((p.chip.as_str(), p.hostname.as_str(), parsed_to_metrics(p)))
         })
         .collect();
@@ -724,10 +793,12 @@ fn fleet_to_prometheus(fleet: &[Mutex<HostState>]) -> String {
         }
     }
 
-    // Liveness: 1 if the agent responded within ~10 intervals, 0 otherwise.
+    // Liveness: 1 if the agent responded within the last 10 intervals, else 0.
     // Emitted for every configured target, including ones that have never
     // responded, so Prometheus alerts can catch dead agents.
-    out.push_str("# HELP power_monitor_host_up 1 if the agent responded to the most recent poll within 10 seconds\n");
+    out.push_str(
+        "# HELP power_monitor_host_up 1 if the agent responded within the last 10 poll intervals\n",
+    );
     out.push_str("# TYPE power_monitor_host_up gauge\n");
     for live in &snapshot {
         let chip = live.parsed.as_ref().map(|p| p.chip.as_str()).unwrap_or("");
@@ -797,11 +868,9 @@ fn handle_connection(
     }
 
     if let Some(required) = auth
-        && !constant_time_eq(extract_bearer(&buf), required)
+        && !dashboard_authorized(&buf, required)
     {
-        let body = "{\"error\":\"unauthorized\"}";
-        let response = http_response("401 Unauthorized", "application/json", body);
-        stream.write_all(&response).ok();
+        stream.write_all(&dashboard_unauthorized()).ok();
         return;
     }
 
@@ -821,7 +890,7 @@ fn handle_connection(
             stream.write_all(&response).ok();
         }
         "/metrics" => {
-            let body = fleet_to_prometheus(&fleet);
+            let body = fleet_to_prometheus(&fleet, Duration::from_millis(poll_interval_ms));
             let response =
                 http_response("200 OK", "text/plain; version=0.0.4; charset=utf-8", &body);
             stream.write_all(&response).ok();
@@ -846,7 +915,10 @@ fn plist_path() -> Option<std::path::PathBuf> {
     )
 }
 
-fn do_install(hosts: &str, port: u16, interval_ms: u64, auth: crate::args::AuthArg) {
+/// Install the launchd agent. `source` is the arguments that say which hosts to
+/// poll, passed through as given so that `--tailnet` is looked up again every
+/// time the collector starts.
+fn do_install(source: &[&str], port: u16, interval_ms: u64, auth: crate::args::AuthArg) {
     use crate::args::AuthArg;
 
     let exe = match std::env::current_exe() {
@@ -859,15 +931,10 @@ fn do_install(hosts: &str, port: u16, interval_ms: u64, auth: crate::args::AuthA
     let exe_str = exe.to_string_lossy().into_owned();
 
     let mut args_xml = String::new();
-    let mut push = |s: &str| {
-        args_xml.push_str("\t\t<string>");
-        args_xml.push_str(s);
-        args_xml.push_str("</string>\n");
-    };
+    let mut push = |s: &str| crate::args::push_plist_string(&mut args_xml, s);
     push(&exe_str);
     push("collect");
-    push("--host");
-    push(hosts);
+    source.iter().for_each(|arg| push(arg));
     push("--port");
     push(&port.to_string());
     push("--interval");
@@ -988,7 +1055,7 @@ pub(crate) fn write_usage(w: &mut impl Write) {
     );
     let _ = writeln!(
         w,
-        "      --tailnet       Auto-discover hosts via 'tailscale status'"
+        "      --tailnet       Discover hosts via 'tailscale status' at every start"
     );
     let _ = writeln!(w, "                      (mutually exclusive with --host)");
     let _ = writeln!(
@@ -1001,7 +1068,11 @@ pub(crate) fn write_usage(w: &mut impl Write) {
     );
     let _ = writeln!(
         w,
-        "      --auth TOKEN    Forward 'Authorization: Bearer TOKEN' to every agent"
+        "      --auth TOKEN    Send TOKEN to every agent, and require it on the dashboard"
+    );
+    let _ = writeln!(
+        w,
+        "                      (in a browser: any user name, TOKEN as the password)"
     );
     let _ = writeln!(
         w,
@@ -1118,7 +1189,9 @@ pub fn run(args: &[String]) {
             (None, Some(p)) => argp::AuthArg::File(p),
             (None, None) => argp::AuthArg::None,
         };
-        do_install(&hosts_str, port, interval_ms, auth_arg);
+        let by_name = ["--host", hosts_str.as_str()];
+        let source: &[&str] = if tailnet { &["--tailnet"] } else { &by_name };
+        do_install(source, port, interval_ms, auth_arg);
         return;
     }
 
@@ -1148,6 +1221,8 @@ pub fn run(args: &[String]) {
         std::process::exit(1);
     });
 
+    // Ask the socket rather than repeating the argument: `--port 0` means "any".
+    let addr = listener.local_addr().map_or(addr, |a| a.to_string());
     eprintln!("Fleet dashboard: http://{addr}/");
     eprintln!("  GET /          -- dashboard HTML");
     eprintln!("  GET /snapshot  -- one-shot fleet JSON");
@@ -1159,7 +1234,7 @@ pub fn run(args: &[String]) {
         interval_ms
     );
     if auth.is_some() {
-        eprintln!("(auth: Authorization: Bearer <token> required on all requests)");
+        eprintln!("(auth: token required on all requests; in a browser, use it as the password)");
     }
 
     let push_interval = interval;
@@ -1236,7 +1311,7 @@ mod tests {
     fn walk_flat_object_yields_keys_and_values() {
         let json = r#"{"a":42,"b":"hi","c":-0.5,"d":null}"#;
         let mut pairs = Vec::new();
-        walk_flat_object(json, |k, v| pairs.push((k.to_string(), v.to_string())));
+        walk_flat_object(json, |k, v| pairs.push((k.to_string(), v.to_string()))).unwrap();
         assert_eq!(
             pairs,
             vec![
@@ -1249,24 +1324,64 @@ mod tests {
     }
 
     #[test]
+    fn walk_flat_object_accepts_what_json_allows() {
+        for json in [
+            "{}",
+            "{ }",
+            r#"{ "a" : 1 , "b" : true }"#,
+            r#"{"a":"quote \" slash \\ \u00e9","b":-0.5E+3}"#,
+        ] {
+            assert!(walk_flat_object(json, |_, _| {}).is_some(), "{json}");
+        }
+    }
+
+    /// Anything let through here is pasted into the fleet snapshot.
+    #[test]
+    fn walk_flat_object_rejects_what_would_break_the_snapshot() {
+        for json in [
+            "",
+            "<html>",
+            "[]",
+            "{",
+            r#"{"a":1"#,
+            r#"{"a":1,}"#,
+            r#"{"a":1}}"#,
+            r#"{"a":1} x"#,
+            r#"{"a" 1}"#,
+            r#"{"a":}"#,
+            r#"{"a":NaN}"#,
+            r#"{"a":inf}"#,
+            r#"{"a":01}"#,
+            r#"{"a":.5}"#,
+            r#"{"a":"bad \x escape"}"#,
+            r#"{"a":"unterminated}"#,
+            r#"{"a":{"b":1}}"#,
+            "{\"a\":\n1}",
+            "{\"a\":\"raw\nnewline\"}",
+        ] {
+            assert!(walk_flat_object(json, |_, _| {}).is_none(), "{json}");
+        }
+    }
+
+    #[test]
     fn parse_sample_preserves_u64_precision() {
         // 2^34 + 1: outside f32 mantissa range.
         let n: u64 = 17_179_869_185;
         let json = format!(r#"{{"memory_total_bytes":{n}}}"#);
-        let s = parse_sample(&json);
+        let s = parse_sample(&json).unwrap();
         assert_eq!(s.memory_total_bytes, n);
     }
 
     #[test]
     fn parse_sample_scientific_notation() {
         let json = r#"{"sys_power":1.5e3}"#;
-        let s = parse_sample(json);
+        let s = parse_sample(json).unwrap();
         assert!((s.sys_power - 1500.0).abs() < 0.01);
     }
 
     #[test]
     fn parse_sample_missing_field_defaults() {
-        let s = parse_sample(r#"{"chip":"Apple M5"}"#);
+        let s = parse_sample(r#"{"chip":"Apple M5"}"#).unwrap();
         assert_eq!(s.chip, "Apple M5");
         assert_eq!(s.sys_power, 0.0);
         assert_eq!(s.memory_total_bytes, 0);
@@ -1276,7 +1391,7 @@ mod tests {
     #[test]
     fn parse_sample_null_temp_round_trips_to_nan() {
         let json = r#"{"chip":"Apple M4","hostname":"sub-1","cpu_temp_c":null,"gpu_temp_c":null,"sys_power":1.2}"#;
-        let s = parse_sample(json);
+        let s = parse_sample(json).unwrap();
         assert!(s.cpu_temp_c.is_nan());
         assert!(s.gpu_temp_c.is_nan());
         assert!((s.sys_power - 1.2).abs() < 0.01);
@@ -1285,7 +1400,7 @@ mod tests {
     #[test]
     fn parse_sample_full_payload() {
         let json = r#"{"timestamp":"2026-04-09T12:00:00Z","version":"0.1.0","hostname":"mac01","chip":"Apple M5","pcpu_cores":4,"ecpu_cores":6,"gpu_cores":10,"interval_ms":1000,"sys_power":12.3,"cpu_power":3.1,"gpu_power":1.2,"ane_power":0.0,"dram_power":0.5,"all_power":4.3,"ecpu_util":0.10,"ecpu_freq_mhz":1200,"pcpu_util":0.15,"pcpu_freq_mhz":2500,"gpu_util":0.05,"gpu_freq_mhz":700,"cpu_temp_c":45.0,"gpu_temp_c":44.0,"memory_used_bytes":8000000000,"memory_total_bytes":16000000000,"swap_used_bytes":0,"swap_total_bytes":0}"#;
-        let s = parse_sample(json);
+        let s = parse_sample(json).unwrap();
         assert_eq!(s.chip, "Apple M5");
         assert_eq!(s.hostname, "mac01");
         assert!((s.sys_power - 12.3).abs() < 0.01);
@@ -1464,7 +1579,7 @@ mod tests {
 
     #[test]
     fn prometheus_emits_help_and_type_lines() {
-        let text = fleet_to_prometheus(&fleet([]));
+        let text = fleet_to_prometheus(&fleet([]), Duration::from_secs(1));
         assert!(text.contains("# HELP power_monitor_sys_power_watts"));
         assert!(text.contains("# TYPE power_monitor_sys_power_watts gauge"));
         assert!(text.contains("# HELP power_monitor_host_up"));
@@ -1480,7 +1595,7 @@ mod tests {
             ..Default::default()
         });
         h.last_ok_at = Some(Instant::now());
-        let text = fleet_to_prometheus(&fleet([h]));
+        let text = fleet_to_prometheus(&fleet([h]), Duration::from_secs(1));
         assert!(
             text.contains("power_monitor_sys_power_watts{chip=\"Apple M5\",host=\"mac01\"} 12.500")
         );
@@ -1492,10 +1607,35 @@ mod tests {
     #[test]
     fn prometheus_host_up_is_zero_for_never_seen() {
         let f = fleet([HostState::new("never-seen:9090".into())]);
-        let text = fleet_to_prometheus(&f);
+        let text = fleet_to_prometheus(&f, Duration::from_secs(1));
         assert!(text.contains(
             "power_monitor_host_up{chip=\"\",host=\"never-seen\",target=\"never-seen:9090\"} 0"
         ));
+    }
+
+    /// A host that stopped answering must not keep exporting its last readings.
+    #[test]
+    fn prometheus_drops_gauges_of_offline_hosts() {
+        let mut h = HostState::new("mac01:9090".into());
+        h.parsed = Some(ParsedSample {
+            chip: "Apple M5".into(),
+            hostname: "mac01".into(),
+            sys_power: 12.5,
+            ..Default::default()
+        });
+        h.last_ok_at = Instant::now().checked_sub(Duration::from_secs(30));
+        assert!(h.last_ok_at.is_some());
+        let f = fleet([h]);
+
+        // Polled every second, 30 s of silence is an outage.
+        let text = fleet_to_prometheus(&f, Duration::from_secs(1));
+        assert!(!text.contains("power_monitor_sys_power_watts{"));
+        assert!(text.contains("target=\"mac01:9090\"} 0"));
+
+        // Polled every 15 s, it's two missed polls.
+        let text = fleet_to_prometheus(&f, Duration::from_secs(15));
+        assert!(text.contains("power_monitor_sys_power_watts{"));
+        assert!(text.contains("target=\"mac01:9090\"} 1"));
     }
 
     // ── Tailnet discovery parsing ───────────────────────────────────────────

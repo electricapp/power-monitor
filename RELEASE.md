@@ -8,7 +8,6 @@ Scaffolded:
 
 - `Cargo.toml` has `readme`, `license`, `keywords`, `categories`, `exclude`.
 - Repository URL is commented out; uncomment after moving to the public repo.
-- `CHANGELOG.md` has a stamped `[0.1.0]` section.
 - `release-crate.sh` runs the full pre-flight.
 
 Run locally (no account needed):

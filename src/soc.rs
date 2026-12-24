@@ -313,8 +313,8 @@ fn parse_voltage_states(data: &[u8]) -> Vec<u32> {
     let n = data.len() / 8;
     let mut raw: Vec<u32> = Vec::with_capacity(n);
     let mut max = 0u32;
-    for chunk in data.chunks_exact(8) {
-        let f = u32::from_le_bytes(chunk[..4].try_into().unwrap());
+    for &[a, b, c, d, ..] in data.as_chunks::<8>().0 {
+        let f = u32::from_le_bytes([a, b, c, d]);
         if f > max {
             max = f;
         }
@@ -338,12 +338,36 @@ fn parse_voltage_states(data: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// Frequency tables of the two fastest CPU tiers, as `(lower, higher)` property
+/// names, from the pmgr node's `acc-clusters`.
+///
+/// Each 8-byte entry starts with a `voltage-states` index and a tier, higher
+/// being faster. M5 Max lists a slowest tier it has no cores for, so the lower
+/// of the pair is the *second fastest*, not the first.
+fn acc_cluster_tables(data: &[u8]) -> Option<(String, String)> {
+    let mut clusters: Vec<(u8, u8)> = data
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&[index, tier, ..]| (tier, index))
+        .collect();
+    clusters.sort_unstable();
+    let [.., (_, lower), (_, higher)] = clusters[..] else {
+        return None;
+    };
+    let table = |index: u8| format!("voltage-states{index}-sram");
+    Some((table(lower), table(higher)))
+}
+
 /// Read CPU/GPU DVFS frequency tables from the `AppleARMIODevice` pmgr node.
 ///
-/// Confirmed property names (M1–M5, macmon blog post, 2024):
+/// Property names (confirmed on M5; the rest from macmon):
 ///   `voltage-states1-sram` → E-cluster
 ///   `voltage-states5-sram` → P-cluster
 ///   `voltage-states9`      → GPU
+///
+/// Chips without the first two, such as M5 Max, name their tables in
+/// `acc-clusters` ([`acc_cluster_tables`]).
 ///
 /// Returns `(ecpu_mhz, pcpu_mhz, gpu_mhz)`.
 fn read_dvfs_frequencies() -> (Vec<u32>, Vec<u32>, Vec<u32>) {
@@ -369,17 +393,24 @@ fn read_dvfs_frequencies() -> (Vec<u32>, Vec<u32>, Vec<u32>) {
                 break;
             }
 
-            let e: Vec<u8> = read_iokit_data(service, "voltage-states1-sram");
+            let mut e: Vec<u8> = read_iokit_data(service, "voltage-states1-sram");
             // voltage-states5-sram = P-cluster (M1–M5 base/Pro/Max)
             // voltage-states11-sram = second P-cluster on Max/Ultra chips
-            let p: Vec<u8> = {
-                let v = read_iokit_data::<u8>(service, "voltage-states5-sram");
-                if v.is_empty() {
-                    read_iokit_data(service, "voltage-states11-sram")
-                } else {
-                    v
+            let mut p: Vec<u8> = read_iokit_data(service, "voltage-states5-sram");
+            if p.is_empty() {
+                p = read_iokit_data(service, "voltage-states11-sram");
+            }
+            if (e.is_empty() || p.is_empty())
+                && let Some((lower, higher)) =
+                    acc_cluster_tables(&read_iokit_data::<u8>(service, "acc-clusters"))
+            {
+                if e.is_empty() {
+                    e = read_iokit_data(service, &lower);
                 }
-            };
+                if p.is_empty() {
+                    p = read_iokit_data(service, &higher);
+                }
+            }
             let g: Vec<u8> = read_iokit_data(service, "voltage-states9");
 
             if !e.is_empty() {
@@ -568,7 +599,7 @@ impl SocInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_voltage_states;
+    use super::{acc_cluster_tables, parse_voltage_states};
 
     fn entry(freq_raw: u32, volt: u32) -> [u8; 8] {
         let mut b = [0u8; 8];
@@ -579,6 +610,29 @@ mod tests {
 
     fn make_data(entries: &[(u32, u32)]) -> Vec<u8> {
         entries.iter().flat_map(|&(f, v)| entry(f, v)).collect()
+    }
+
+    /// `acc-clusters` as captured from an M5 Max (by macmon) and an M5.
+    #[test]
+    fn acc_clusters_names_the_two_fastest_tiers() {
+        let tables = |entries: &[[u8; 2]]| {
+            let data: Vec<u8> = entries
+                .iter()
+                .flat_map(|&[index, tier]| [index, tier, 0, 0, 0, 0, 0, 0])
+                .collect();
+            acc_cluster_tables(&data)
+        };
+        let named = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!(
+            tables(&[[0x16, 0], [0x17, 1], [0x05, 2]]),
+            named("voltage-states23-sram", "voltage-states5-sram")
+        );
+        assert_eq!(
+            tables(&[[0x02, 0], [0x05, 1]]),
+            named("voltage-states2-sram", "voltage-states5-sram")
+        );
+        assert_eq!(tables(&[[0x05, 1]]), None);
+        assert_eq!(tables(&[]), None);
     }
 
     #[test]

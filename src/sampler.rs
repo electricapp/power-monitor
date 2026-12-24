@@ -1,10 +1,10 @@
 //! High-level [`Sampler`] that aggregates SMC, IOReport, and system metrics
 //! into a single [`Metrics`] snapshot over a configurable time window.
 //!
-//! Takes `N_SAMPLES` sub-samples for IOReport data (to smooth transient P-state
-//! residency spikes) and averages them. Slow-changing data (thermals, memory,
-//! sys power) is read **once per window** — no point reading SMC four times
-//! for values that drift over tens of seconds.
+//! IOReport's energy and residency channels are running totals, so the change
+//! between the start and end of a window *is* the average over it: one read per
+//! window is exact, and extra reads in between only cost CPU. Everything else
+//! (thermals, memory, sys power) is also read once per window.
 //!
 //! After warm-up, the sample path is allocation-free.
 
@@ -12,15 +12,13 @@ use std::thread;
 use std::time::Duration;
 
 use crate::Smc;
-use crate::ioreport::{ChannelGroup, ChannelKind, EnergyUnit, MultiGroupSampler, StateResidency};
+use crate::ioreport::{ChannelGroup, ChannelKind, MultiGroupSampler, StateResidency};
 use crate::memory::{self, MemoryInfo, SwapInfo};
 use crate::soc::SocInfo;
 
-/// Default sub-sample count — a window is split this many times for
-/// IOReport smoothing. Callers that need higher-resolution sampling
-/// (e.g. a telemetry UI that wants ≥10 Hz frames) can override this
-/// with [`Sampler::with_samples_per_window`].
-pub const N_SAMPLES: usize = 4;
+/// Default number of IOReport reads per window. More reads don't change the
+/// result (see the module docs), and each costs over a millisecond of CPU.
+pub const N_SAMPLES: usize = 1;
 
 /// Minimum dwell per sub-sample in milliseconds. IOReport subscriptions
 /// need at least this long for the kernel to emit a delta on every
@@ -54,9 +52,10 @@ pub struct ClusterMetrics {
 #[non_exhaustive]
 pub struct Metrics {
     // ── Utilisation ──────────────────────────────────────────────────────────
-    /// Efficiency CPU cluster (ECPU, and MCPU on M5 Pro/Max).
+    /// Lowest CPU tier: ECPU, or MCPU on M5 Pro/Max, which have no ECPU.
     pub ecpu: ClusterMetrics,
-    /// Performance CPU cluster (PCPU / "Super" on M5).
+    /// Performance CPU cluster (PCPU / "Super" on M5). On M6, which has all
+    /// three tiers, also its MCPU cores: they share PCPU's frequency table.
     pub pcpu: ClusterMetrics,
     /// GPU.
     pub gpu_util: f32,
@@ -114,33 +113,31 @@ pub struct Sampler {
     pcpu_freqs: Vec<u32>,
     gpu_freqs: Vec<u32>,
     // Per-cluster state accumulator scratch — persistent so names are cached
-    // across calls and ticks are simply overwritten each sub-sample.
+    // across calls; ticks are zeroed at the start of each window.
     ecpu_scratch: Vec<StateResidency>,
     pcpu_scratch: Vec<StateResidency>,
     gpu_scratch: Vec<StateResidency>,
     // Pre-classified per-channel routing tags, parallel to `multi.channels()`.
     // Rebuilt on schema change (channel count drift); after that, the inner
-    // sub-sample loop is a tag dispatch — no per-channel string compares.
+    // sample loop is a tag dispatch — no per-channel string compares.
     routing: Vec<RouteTag>,
-    /// Number of sub-samples to average per `get_metrics` call. Default
-    /// [`N_SAMPLES`]; a telemetry UI that wants high-rate frames can
-    /// drop this to 1 or 2 (see [`Sampler::with_samples_per_window`]).
+    /// Number of IOReport reads per `get_metrics` call. Default [`N_SAMPLES`].
     samples_per_window: usize,
 }
 
 /// Per-channel routing tag, computed once at schema build and reused on the
-/// hot path. Eliminates per-channel string matching in the sub-sample loop.
+/// hot path. Eliminates per-channel string matching in the sample loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RouteTag {
     /// Channel is irrelevant or has no destination.
     Skip,
-    /// EnergyModel: route watts to `acc.gpu_power` (instantaneous "GPU", not "GPU Energy").
+    /// EnergyModel: add to `acc.gpu_joules` ("GPU Energy", or else "GPU").
     EnergyGpu,
-    /// EnergyModel: route watts to `acc.cpu_power` (any "*CPU Energy" channel).
+    /// EnergyModel: add to `acc.cpu_joules` (any "*CPU Energy" channel).
     EnergyCpu,
-    /// EnergyModel: route watts to `acc.ane_power`.
+    /// EnergyModel: add to `acc.ane_joules`.
     EnergyAne,
-    /// EnergyModel: route watts to `acc.dram_power`.
+    /// EnergyModel: add to `acc.dram_joules`.
     EnergyDram,
     /// CpuStats P-state residency for the performance cluster (PCPU*).
     ClusterP,
@@ -156,10 +153,10 @@ impl Sampler {
         Self::with_samples_per_window(N_SAMPLES)
     }
 
-    /// Open all subsystems with a custom sub-sample count. Lower values
-    /// reduce the latency of the first frame (and the cadence of every
-    /// frame thereafter) at the cost of less averaging. Values below 1
-    /// are clamped to 1.
+    /// Open all subsystems, splitting each window into `samples` IOReport
+    /// reads. The metrics are the same for any count, so there is rarely a
+    /// reason to raise it above the default of 1: it adds CPU cost and
+    /// lengthens the shortest possible window. Values below 1 are clamped to 1.
     pub fn with_samples_per_window(samples: usize) -> Option<Self> {
         let multi = MultiGroupSampler::new()?;
         let smc = Smc::open().ok()?;
@@ -194,12 +191,11 @@ impl Sampler {
 
     /// Sample metrics over `duration_ms` milliseconds.
     ///
-    /// IOReport channels are sub-sampled `samples_per_window` times for
-    /// smoothing; SMC thermals, power, and memory are read **once** at
-    /// the end of the window (they change slowly compared to the sampling
-    /// rate). Each sub-sample dwells at least `MIN_SUB_MS` milliseconds
+    /// Power and utilisation cover the whole window; SMC thermals, system
+    /// power, and memory are read **once** at the end of it (they change slowly
+    /// compared to the sampling rate). Each IOReport read dwells at least 50 ms
     /// regardless of `duration_ms`, so the actual call duration is
-    /// `max(duration_ms, samples_per_window * MIN_SUB_MS)`.
+    /// `max(duration_ms, samples_per_window * 50)`.
     ///
     /// # Blocking
     ///
@@ -208,32 +204,46 @@ impl Sampler {
         let n = self.samples_per_window;
         let sub_ms = (duration_ms / n as u64).max(MIN_SUB_MS);
         let mut acc = Accum::default();
+        reset_ticks(&mut self.ecpu_scratch);
+        reset_ticks(&mut self.pcpu_scratch);
+        reset_ticks(&mut self.gpu_scratch);
 
         for _ in 0..n {
             thread::sleep(Duration::from_millis(sub_ms));
             let interval_ms = self.multi.sample();
+            if interval_ms <= 0.0 {
+                // No sample: the channels still hold values already counted.
+                // The next successful read covers this gap.
+                continue;
+            }
             acc.interval_ms += interval_ms;
 
             let channels = self.multi.channels();
             if self.routing.len() != channels.len() {
                 self.routing.clear();
                 self.routing.reserve(channels.len());
-                self.routing.extend(channels.iter().map(classify_channel));
+                let layout = Layout::of(channels);
+                self.routing
+                    .extend(channels.iter().map(|ch| classify_channel(ch, layout)));
             }
 
-            process_sub_sample(
+            accumulate(
                 channels,
                 &self.routing,
-                interval_ms,
                 &mut self.ecpu_scratch,
                 &mut self.pcpu_scratch,
                 &mut self.gpu_scratch,
-                &self.ecpu_freqs,
-                &self.pcpu_freqs,
-                &self.gpu_freqs,
                 &mut acc,
             );
         }
+
+        let ecpu = cluster_metrics(&self.ecpu_scratch, &self.ecpu_freqs);
+        let pcpu = cluster_metrics(&self.pcpu_scratch, &self.pcpu_freqs);
+        let gpu = cluster_metrics(&self.gpu_scratch, &self.gpu_freqs);
+        let cpu_power = acc.watts(acc.cpu_joules);
+        let gpu_power = acc.watts(acc.gpu_joules);
+        let ane_power = acc.watts(acc.ane_joules);
+        let dram_power = acc.watts(acc.dram_joules);
 
         let (cpu_t, gpu_t) = self.smc.read_cpu_gpu_temps();
         let sys_power = self.smc.read_system_power();
@@ -261,35 +271,69 @@ impl Sampler {
             .map(|f| (f.rpm as u32, f.max_rpm as u32))
             .unwrap_or((0, 0));
 
-        acc.finish(
-            n,
+        Metrics {
+            ecpu,
+            pcpu,
+            gpu_util: gpu.utilization,
+            gpu_freq_mhz: gpu.freq_mhz,
+            cpu_power,
+            gpu_power,
+            ane_power,
+            dram_power,
+            all_power: cpu_power + gpu_power + ane_power,
+            sys_power,
+            memory: mem,
+            swap,
             cpu_temp,
             gpu_temp,
-            sys_power,
-            mem,
-            swap,
             fan_rpm,
             fan_max_rpm,
-        )
+            interval_ms: acc.interval_ms,
+        }
+    }
+}
+
+/// What a chip's channel list as a whole says about how to route each channel.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    /// Has efficiency cores, so MCPU cores aren't its lowest tier.
+    has_ecpu: bool,
+    /// Reports GPU energy as `GPU Energy`.
+    has_gpu_energy: bool,
+}
+
+impl Layout {
+    fn of(channels: &[crate::ioreport::ChannelSample]) -> Self {
+        Layout {
+            has_ecpu: channels.iter().any(|ch| {
+                ch.group == ChannelGroup::CpuStats
+                    && classify_cpu_core(&ch.channel) == Some(CpuCore::E)
+            }),
+            has_gpu_energy: channels
+                .iter()
+                .any(|ch| ch.group == ChannelGroup::EnergyModel && ch.channel == "GPU Energy"),
+        }
     }
 }
 
 /// Classify one channel into a [`RouteTag`]. Called once per channel at
-/// schema-build time; the hot sub-sample loop only reads tags by index.
-fn classify_channel(ch: &crate::ioreport::ChannelSample) -> RouteTag {
+/// schema-build time; the hot loop only reads tags by index.
+fn classify_channel(ch: &crate::ioreport::ChannelSample, layout: Layout) -> RouteTag {
     match ch.group {
         ChannelGroup::EnergyModel => match ch.channel.as_str() {
-            // "GPU" = per-interval delta in mJ (correct).
-            // "GPU Energy" = absolute lifetime accumulator — do NOT use.
-            "GPU" => RouteTag::EnergyGpu,
+            // The same quantity in nJ and mJ; counting both would double it.
+            // macmon finds the first on every chip, so prefer it.
+            "GPU Energy" => RouteTag::EnergyGpu,
+            "GPU" if !layout.has_gpu_energy => RouteTag::EnergyGpu,
             n if n.ends_with("CPU Energy") => RouteTag::EnergyCpu,
             n if n.starts_with("ANE") => RouteTag::EnergyAne,
             n if n.starts_with("DRAM") => RouteTag::EnergyDram,
             _ => RouteTag::Skip,
         },
-        ChannelGroup::CpuStats => match classify_cpu_cluster(ch.channel.as_str()) {
-            Some(CpuCluster::P) => RouteTag::ClusterP,
-            Some(CpuCluster::EorM) => RouteTag::ClusterEorM,
+        ChannelGroup::CpuStats => match classify_cpu_core(&ch.channel) {
+            Some(CpuCore::P) => RouteTag::ClusterP,
+            Some(CpuCore::M) if layout.has_ecpu => RouteTag::ClusterP,
+            Some(CpuCore::E | CpuCore::M) => RouteTag::ClusterEorM,
             None => RouteTag::Skip,
         },
         ChannelGroup::GpuStats if ch.channel == "GPUPH" => RouteTag::GpuStates,
@@ -297,118 +341,49 @@ fn classify_channel(ch: &crate::ioreport::ChannelSample) -> RouteTag {
     }
 }
 
-/// Per-unit "watts per raw count" scale factor for one sub-sample.
-///
-/// Computing `raw * scale[unit]` replaces `to_joules(raw) / interval_s` —
-/// one multiply per channel instead of one division per channel.
-#[inline]
-fn unit_scale(interval_s: f64) -> [f64; 3] {
-    let inv = 1.0 / interval_s;
-    [
-        1e-3 * inv, // mJ → J/s
-        1e-6 * inv, // µJ → J/s
-        1e-9 * inv, // nJ → J/s
-    ]
-}
-
-#[inline]
-fn unit_index(u: EnergyUnit) -> usize {
-    match u {
-        EnergyUnit::MilliJoule => 0,
-        EnergyUnit::MicroJoule => 1,
-        EnergyUnit::NanoJoule => 2,
-    }
-}
-
-/// Process one IOReport sub-sample: route energy channels to the accumulator
-/// and merge per-core P-state residency into the cluster scratch buffers.
-#[allow(clippy::too_many_arguments)]
-fn process_sub_sample(
+/// Add one IOReport sample to the window: energy to `acc`, and per-core P-state
+/// residency to the cluster scratch buffers.
+fn accumulate(
     channels: &[crate::ioreport::ChannelSample],
     routing: &[RouteTag],
-    interval_ms: f32,
     ecpu_scratch: &mut Vec<StateResidency>,
     pcpu_scratch: &mut Vec<StateResidency>,
     gpu_scratch: &mut Vec<StateResidency>,
-    ecpu_freqs: &[u32],
-    pcpu_freqs: &[u32],
-    gpu_freqs: &[u32],
     acc: &mut Accum,
 ) {
-    // Zero cluster tick accumulators for this sub-sample (names preserved).
-    reset_ticks(ecpu_scratch);
-    reset_ticks(pcpu_scratch);
-    reset_ticks(gpu_scratch);
-
-    if interval_ms <= 0.0 {
-        return;
-    }
-    let scale = unit_scale(f64::from(interval_ms) / 1000.0);
-
     for (ch, &tag) in channels.iter().zip(routing) {
-        match tag {
-            RouteTag::Skip => continue,
-            RouteTag::EnergyGpu
-            | RouteTag::EnergyCpu
-            | RouteTag::EnergyAne
-            | RouteTag::EnergyDram => {
-                let ChannelKind::Energy(raw) = ch.kind else {
-                    continue;
-                };
-                let watts = (raw as f64 * scale[unit_index(ch.unit)]) as f32;
-                match tag {
-                    RouteTag::EnergyGpu => acc.gpu_power += watts,
-                    RouteTag::EnergyCpu => acc.cpu_power += watts,
-                    RouteTag::EnergyAne => acc.ane_power += watts,
-                    RouteTag::EnergyDram => acc.dram_power += watts,
-                    _ => unreachable!(),
-                }
+        match (tag, &ch.kind) {
+            (RouteTag::EnergyGpu, &ChannelKind::Energy(raw)) => {
+                acc.gpu_joules += ch.unit.to_joules(raw);
             }
-            RouteTag::ClusterP => {
-                if let ChannelKind::States(ref states) = ch.kind {
-                    add_ticks(pcpu_scratch, states);
-                }
+            (RouteTag::EnergyCpu, &ChannelKind::Energy(raw)) => {
+                acc.cpu_joules += ch.unit.to_joules(raw);
             }
-            RouteTag::ClusterEorM => {
-                if let ChannelKind::States(ref states) = ch.kind {
-                    add_ticks(ecpu_scratch, states);
-                }
+            (RouteTag::EnergyAne, &ChannelKind::Energy(raw)) => {
+                acc.ane_joules += ch.unit.to_joules(raw);
             }
-            RouteTag::GpuStates => {
-                if let ChannelKind::States(ref states) = ch.kind {
-                    add_ticks(gpu_scratch, states);
-                }
+            (RouteTag::EnergyDram, &ChannelKind::Energy(raw)) => {
+                acc.dram_joules += ch.unit.to_joules(raw);
             }
+            (RouteTag::ClusterP, ChannelKind::States(states)) => add_ticks(pcpu_scratch, states),
+            (RouteTag::ClusterEorM, ChannelKind::States(states)) => add_ticks(ecpu_scratch, states),
+            (RouteTag::GpuStates, ChannelKind::States(states)) => add_ticks(gpu_scratch, states),
+            _ => {}
         }
-    }
-
-    // Cluster utilisation for this sub-sample.
-    if !ecpu_scratch.is_empty() {
-        let (freq, util) = calc_utilization(ecpu_scratch, ecpu_freqs);
-        acc.ecpu_freq += freq as f32;
-        acc.ecpu_util += util;
-    }
-    if !pcpu_scratch.is_empty() {
-        let (freq, util) = calc_utilization(pcpu_scratch, pcpu_freqs);
-        acc.pcpu_freq += freq as f32;
-        acc.pcpu_util += util;
-    }
-    if !gpu_scratch.is_empty() {
-        let (freq, util) = calc_utilization(gpu_scratch, gpu_freqs);
-        acc.gpu_freq += freq as f32;
-        acc.gpu_util += util;
     }
 }
 
 // ── CPU cluster classifier ────────────────────────────────────────────────────
 
-/// Which cluster tier a `CPU Stats` channel belongs to.
+/// Which kind of core a `CPU Stats` channel belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CpuCluster {
-    /// Performance cluster (`PCPU*`).
+enum CpuCore {
+    /// Performance (`PCPU*`).
     P,
-    /// Efficiency (`ECPU*`) or M5 mid-tier (`MCPU*`) cluster.
-    EorM,
+    /// Mid-tier (`MCPU*`, M5 Pro/Max and M6).
+    M,
+    /// Efficiency (`ECPU*`).
+    E,
 }
 
 /// Strip the `DIE_N_` prefix IOReport prepends on Ultra / multi-die SoCs.
@@ -424,19 +399,33 @@ fn strip_die_prefix(name: &str) -> &str {
     }
 }
 
-/// Classify an IOReport `CPU Stats` channel name into a cluster tier.
-///
-/// Prefix-anchored (post-`DIE_N_` strip) so a stray substring like `"APCPU"`
-/// can't accidentally route to the P-cluster.
+/// Strip the `EACC_` / `PACC0_` core-complex prefix M6 adds.
 #[inline]
-fn classify_cpu_cluster(name: &str) -> Option<CpuCluster> {
-    let stem = strip_die_prefix(name);
-    if stem.starts_with("PCPU") {
-        Some(CpuCluster::P)
-    } else if stem.starts_with("ECPU") || stem.starts_with("MCPU") {
-        Some(CpuCluster::EorM)
-    } else {
-        None
+fn strip_complex_prefix(name: &str) -> &str {
+    match name.split_once('_') {
+        Some((complex, rest))
+            if complex.is_ascii()
+                && complex.get(1..4) == Some("ACC")
+                && complex[4..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            rest
+        }
+        _ => name,
+    }
+}
+
+/// Classify an IOReport `CPU Stats` channel name by core type.
+///
+/// Prefix-anchored (after stripping the die and complex) so a stray substring
+/// like `"APCPU"` can't accidentally route to the P-cluster.
+#[inline]
+fn classify_cpu_core(name: &str) -> Option<CpuCore> {
+    let stem = strip_complex_prefix(strip_die_prefix(name));
+    match stem.get(..4)? {
+        "PCPU" => Some(CpuCore::P),
+        "MCPU" => Some(CpuCore::M),
+        "ECPU" => Some(CpuCore::E),
+        _ => None,
     }
 }
 
@@ -452,16 +441,16 @@ fn reset_ticks(accum: &mut [StateResidency]) {
 
 /// Accumulate residency ticks from `src` into `accum` element-wise.
 ///
-/// On the very first call (length mismatch), the schema is copied from `src`
-/// — that's the only path that allocates. Subsequent calls only touch `ticks`.
+/// States `accum` doesn't have yet are copied from `src`; that's the only path
+/// that allocates, and only until `accum` has grown to the longest channel in
+/// the cluster. Cores with differing P-state counts therefore still add up.
 fn add_ticks(accum: &mut Vec<StateResidency>, src: &[StateResidency]) {
-    if accum.len() != src.len() {
-        accum.clear();
-        accum.extend_from_slice(src);
-    } else {
-        for (a, s) in accum.iter_mut().zip(src) {
-            a.ticks += s.ticks;
-        }
+    let known = accum.len();
+    for (a, s) in accum.iter_mut().zip(src) {
+        a.ticks += s.ticks;
+    }
+    if let Some(new) = src.get(known..) {
+        accum.extend_from_slice(new);
     }
 }
 
@@ -522,64 +511,34 @@ pub fn calc_utilization(states: &[StateResidency], freqs: &[u32]) -> (u32, f32) 
     (avg_freq, utilization)
 }
 
-// ── Averaging accumulator ─────────────────────────────────────────────────────
+fn cluster_metrics(states: &[StateResidency], freqs: &[u32]) -> ClusterMetrics {
+    let (freq_mhz, utilization) = calc_utilization(states, freqs);
+    ClusterMetrics {
+        freq_mhz,
+        utilization,
+    }
+}
 
+// ── Window accumulator ────────────────────────────────────────────────────────
+
+/// Energy and time summed over one window. Kept in joules so that the division
+/// by time happens once, weighting every part of the window equally.
 #[derive(Default)]
 struct Accum {
-    ecpu_freq: f32,
-    ecpu_util: f32,
-    pcpu_freq: f32,
-    pcpu_util: f32,
-    gpu_freq: f32,
-    gpu_util: f32,
-    cpu_power: f32,
-    gpu_power: f32,
-    ane_power: f32,
-    dram_power: f32,
+    cpu_joules: f64,
+    gpu_joules: f64,
+    ane_joules: f64,
+    dram_joules: f64,
     interval_ms: f32,
 }
 
 impl Accum {
-    #[allow(clippy::too_many_arguments)]
-    fn finish(
-        self,
-        n: usize,
-        cpu_temp: f32,
-        gpu_temp: f32,
-        sys_power: f32,
-        memory: MemoryInfo,
-        swap: SwapInfo,
-        fan_rpm: u32,
-        fan_max_rpm: u32,
-    ) -> Metrics {
-        let nf = n as f32;
-        let cpu_power = self.cpu_power / nf;
-        let gpu_power = self.gpu_power / nf;
-        let ane_power = self.ane_power / nf;
-        Metrics {
-            ecpu: ClusterMetrics {
-                freq_mhz: (self.ecpu_freq / nf) as u32,
-                utilization: self.ecpu_util / nf,
-            },
-            pcpu: ClusterMetrics {
-                freq_mhz: (self.pcpu_freq / nf) as u32,
-                utilization: self.pcpu_util / nf,
-            },
-            gpu_util: self.gpu_util / nf,
-            gpu_freq_mhz: (self.gpu_freq / nf) as u32,
-            cpu_power,
-            gpu_power,
-            ane_power,
-            dram_power: self.dram_power / nf,
-            all_power: cpu_power + gpu_power + ane_power,
-            sys_power,
-            cpu_temp,
-            gpu_temp,
-            memory,
-            swap,
-            fan_rpm,
-            fan_max_rpm,
-            interval_ms: self.interval_ms,
+    /// Average watts over the window; zero if nothing was sampled.
+    fn watts(&self, joules: f64) -> f32 {
+        if self.interval_ms > 0.0 {
+            (joules / (f64::from(self.interval_ms) / 1000.0)) as f32
+        } else {
+            0.0
         }
     }
 }
@@ -698,6 +657,147 @@ mod tests {
         assert_eq!(accum[0].name, "IDLE");
     }
 
+    /// Channels of different lengths in one cluster must not wipe each other.
+    #[test]
+    fn add_ticks_keeps_every_core_when_state_counts_differ() {
+        let long = [sr("IDLE", 10), sr("P1", 20), sr("P2", 30)];
+        let short = [sr("IDLE", 1), sr("P1", 2)];
+        for order in [[&long[..], &short[..]], [&short[..], &long[..]]] {
+            let mut accum = Vec::new();
+            for src in order {
+                add_ticks(&mut accum, src);
+            }
+            let ticks: Vec<u64> = accum.iter().map(|s| s.ticks).collect();
+            assert_eq!(ticks, [11, 22, 30]);
+        }
+    }
+
+    // ── accumulate ───────────────────────────────────────────────────────────
+
+    fn channel(
+        group: ChannelGroup,
+        name: &str,
+        kind: ChannelKind,
+    ) -> crate::ioreport::ChannelSample {
+        crate::ioreport::ChannelSample {
+            group,
+            channel: name.into(),
+            kind,
+            ..Default::default()
+        }
+    }
+
+    fn route(channels: &[crate::ioreport::ChannelSample]) -> Vec<RouteTag> {
+        let layout = Layout::of(channels);
+        channels
+            .iter()
+            .map(|ch| classify_channel(ch, layout))
+            .collect()
+    }
+
+    /// Channel names per chip, as listed by macmon.
+    #[test]
+    fn cpu_cores_route_correctly_on_every_chip() {
+        use RouteTag::{ClusterEorM as Low, ClusterP as High};
+        for (chip, cores) in [
+            ("M1-M5", &[("ECPU0", Low), ("PCPU0", High)][..]),
+            ("M5 Max", &[("MCPU0", Low), ("PCPU0", High)]),
+            (
+                "Ultra",
+                &[("DIE_0_ECPU_CPU0", Low), ("DIE_1_PCPU1_CPU0", High)],
+            ),
+            (
+                "M6",
+                &[
+                    ("EACC_ECPU0", Low),
+                    ("PACC0_MCPU2", High),
+                    ("PACC0_PCPU0", High),
+                ],
+            ),
+        ] {
+            let channels: Vec<_> = cores
+                .iter()
+                .map(|(name, _)| {
+                    channel(
+                        ChannelGroup::CpuStats,
+                        name,
+                        ChannelKind::States(Vec::new()),
+                    )
+                })
+                .collect();
+            let want: Vec<RouteTag> = cores.iter().map(|&(_, tag)| tag).collect();
+            assert_eq!(route(&channels), want, "{chip}");
+        }
+    }
+
+    #[test]
+    fn gpu_energy_is_counted_once_whichever_channels_exist() {
+        use RouteTag::{EnergyGpu as Gpu, Skip};
+        for (names, want) in [
+            (&["GPU", "GPU Energy"][..], &[Skip, Gpu][..]),
+            (&["GPU Energy"], &[Gpu]),
+            (&["GPU"], &[Gpu]),
+        ] {
+            let channels: Vec<_> = names
+                .iter()
+                .map(|name| channel(ChannelGroup::EnergyModel, name, ChannelKind::Energy(1)))
+                .collect();
+            assert_eq!(route(&channels), want, "{names:?}");
+        }
+    }
+
+    /// Run several reads through one window, as `get_metrics` does.
+    fn window(reads: &[(f32, i64, [u64; 3])]) -> (f32, ClusterMetrics) {
+        let mut acc = Accum::default();
+        let (mut e, mut p, mut g) = (Vec::new(), Vec::new(), Vec::new());
+        for &(ms, mj, [idle, slow, fast]) in reads {
+            let channels = [
+                channel(
+                    ChannelGroup::EnergyModel,
+                    "CPU Energy",
+                    ChannelKind::Energy(mj),
+                ),
+                channel(
+                    ChannelGroup::CpuStats,
+                    "PCPU0",
+                    ChannelKind::States(vec![sr("IDLE", idle), sr("P1", slow), sr("P2", fast)]),
+                ),
+            ];
+            let routing = route(&channels);
+            acc.interval_ms += ms;
+            accumulate(&channels, &routing, &mut e, &mut p, &mut g, &mut acc);
+        }
+        (
+            acc.watts(acc.cpu_joules),
+            cluster_metrics(&p, &[1000, 4000]),
+        )
+    }
+
+    /// Splitting a window into reads must not change the answer — including
+    /// uneven reads, and a core that sleeps through most of them. Averaging the
+    /// per-read frequencies instead would report 1000 MHz here, not 4000.
+    #[test]
+    fn splitting_a_window_does_not_change_the_result() {
+        let whole = window(&[(1000.0, 5_000, [900, 0, 100])]);
+        let split = window(&[
+            (100.0, 4_000, [0, 0, 100]),
+            (300.0, 500, [300, 0, 0]),
+            (300.0, 250, [300, 0, 0]),
+            (300.0, 250, [300, 0, 0]),
+        ]);
+        assert_eq!(whole, split);
+        assert!((whole.0 - 5.0).abs() < 1e-6, "watts = {}", whole.0);
+        assert_eq!(whole.1.freq_mhz, 4000);
+        assert!((whole.1.utilization - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_window_without_samples_is_zero_not_nan() {
+        let (watts, cluster) = window(&[]);
+        assert_eq!(watts, 0.0);
+        assert_eq!(cluster, ClusterMetrics::default());
+    }
+
     #[test]
     fn reset_ticks_preserves_names() {
         let mut accum = vec![sr("IDLE", 100), sr("V0P1", 50)];
@@ -712,34 +812,34 @@ mod tests {
 
     #[test]
     fn classify_bare_cluster_names() {
-        assert_eq!(classify_cpu_cluster("PCPU"), Some(CpuCluster::P));
-        assert_eq!(classify_cpu_cluster("PCPU0"), Some(CpuCluster::P));
-        assert_eq!(classify_cpu_cluster("ECPU"), Some(CpuCluster::EorM));
-        assert_eq!(classify_cpu_cluster("ECPU0"), Some(CpuCluster::EorM));
-        assert_eq!(classify_cpu_cluster("MCPU"), Some(CpuCluster::EorM));
-        assert_eq!(classify_cpu_cluster("MCPU1"), Some(CpuCluster::EorM));
+        assert_eq!(classify_cpu_core("PCPU"), Some(CpuCore::P));
+        assert_eq!(classify_cpu_core("PCPU0"), Some(CpuCore::P));
+        assert_eq!(classify_cpu_core("ECPU"), Some(CpuCore::E));
+        assert_eq!(classify_cpu_core("ECPU0"), Some(CpuCore::E));
+        assert_eq!(classify_cpu_core("MCPU"), Some(CpuCore::M));
+        assert_eq!(classify_cpu_core("MCPU1"), Some(CpuCore::M));
     }
 
     #[test]
     fn classify_strips_die_prefix() {
-        assert_eq!(classify_cpu_cluster("DIE_0_PCPU0"), Some(CpuCluster::P));
-        assert_eq!(classify_cpu_cluster("DIE_1_ECPU"), Some(CpuCluster::EorM));
-        assert_eq!(classify_cpu_cluster("DIE_12_MCPU"), Some(CpuCluster::EorM));
+        assert_eq!(classify_cpu_core("DIE_0_PCPU0"), Some(CpuCore::P));
+        assert_eq!(classify_cpu_core("DIE_1_ECPU"), Some(CpuCore::E));
+        assert_eq!(classify_cpu_core("DIE_12_MCPU"), Some(CpuCore::M));
     }
 
     #[test]
     fn classify_rejects_substring_matches() {
         // Must be prefix-anchored — no accidental routing for nearby names.
-        assert_eq!(classify_cpu_cluster("APCPU"), None);
-        assert_eq!(classify_cpu_cluster("XECPU"), None);
-        assert_eq!(classify_cpu_cluster("GPU"), None);
-        assert_eq!(classify_cpu_cluster(""), None);
+        assert_eq!(classify_cpu_core("APCPU"), None);
+        assert_eq!(classify_cpu_core("XECPU"), None);
+        assert_eq!(classify_cpu_core("GPU"), None);
+        assert_eq!(classify_cpu_core(""), None);
     }
 
     #[test]
     fn classify_preserves_original_on_malformed_die_prefix() {
         // DIE_ without a numeric segment — not a DIE prefix, keep whole name.
-        assert_eq!(classify_cpu_cluster("DIE_X_PCPU"), None);
-        assert_eq!(classify_cpu_cluster("DIE_PCPU"), None);
+        assert_eq!(classify_cpu_core("DIE_X_PCPU"), None);
+        assert_eq!(classify_cpu_core("DIE_PCPU"), None);
     }
 }

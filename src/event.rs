@@ -43,8 +43,9 @@ pub enum SamplerEvent {
         /// New channel count observed in the delta dictionary.
         current: usize,
     },
-    /// `IOReportCreateSamplesDelta` returned null. The sample was skipped
-    /// and cached values are stale until the next successful delta.
+    /// IOReport returned a null sample or delta. The read was skipped and
+    /// cached values are stale until the next successful one, which covers the
+    /// whole gap.
     NullDelta,
 }
 
