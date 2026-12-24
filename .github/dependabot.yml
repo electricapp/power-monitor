@@ -1,4 +1,7 @@
 version: 2
+# Both ecosystems wait 7 days before proposing a release, so that a compromised
+# or broken one has time to be noticed and pulled. Security updates are exempt
+# from the cooldown and still arrive at once.
 updates:
   # Rust crate dependencies (Cargo.toml / Cargo.lock). Runtime deps are
   # currently zero; this mostly tracks dev-deps (criterion) and their
@@ -7,6 +10,8 @@ updates:
     directory: "/"
     schedule:
       interval: "daily"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 99
     commit-message:
       prefix: "deps"
@@ -19,6 +24,8 @@ updates:
     directory: "/"
     schedule:
       interval: "daily"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 99
     commit-message:
       prefix: "ci"

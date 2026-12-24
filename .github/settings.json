@@ -4,7 +4,7 @@
       "required_status_checks_contexts": [
         "rustfmt",
         "clippy + test + doc",
-        "msrv (1.96)",
+        "msrv",
         "cargo-deny",
         "cargo-audit",
         "typos",
